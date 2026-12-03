@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <windowsx.h>
 
+#include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
 
@@ -43,6 +44,76 @@ protected:
     }
 };
 
+// Authentic Windows 11 TitleBar caption button (0px gap cluster, 10px Fluent glyph, crimson red Close hover)
+class Win11CaptionButton : public QAbstractButton {
+public:
+    Win11CaptionButton(QChar glyph, bool isClose, QWidget* parent = nullptr)
+        : QAbstractButton(parent), m_glyph(glyph), m_isClose(isClose) {
+        setFixedSize(46, 44);
+        setCursor(Qt::ArrowCursor);
+        setFocusPolicy(Qt::NoFocus);
+        connect(&FluentTheme::instance(), &FluentTheme::themeChanged, this, qOverload<>(&QWidget::update));
+    }
+
+    void setGlyph(QChar g) {
+        m_glyph = g;
+        update();
+    }
+
+protected:
+    void enterEvent(QEnterEvent*) override { m_hovered = true; update(); }
+    void leaveEvent(QEvent*) override { m_hovered = false; m_pressed = false; update(); }
+    void mousePressEvent(QMouseEvent* e) override {
+        if (e->button() == Qt::LeftButton) {
+            m_pressed = true;
+            update();
+        }
+        QAbstractButton::mousePressEvent(e);
+    }
+    void mouseReleaseEvent(QMouseEvent* e) override {
+        m_pressed = false;
+        update();
+        QAbstractButton::mouseReleaseEvent(e);
+    }
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        const auto& pal = FluentTheme::instance().palette();
+
+        QColor bg = Qt::transparent;
+        QColor fg = pal.textPrimary;
+        if (m_isClose) {
+            if (m_pressed) {
+                bg = QColor(0xB2, 0x24, 0x17);
+                fg = Qt::white;
+            } else if (m_hovered) {
+                bg = QColor(0xC4, 0x2B, 0x1C);
+                fg = Qt::white;
+            }
+        } else {
+            if (m_pressed) {
+                bg = pal.subtlePressed;
+            } else if (m_hovered) {
+                bg = pal.subtleHover;
+            }
+        }
+
+        if (bg != Qt::transparent) {
+            p.fillRect(rect(), bg);
+        }
+
+        p.setPen(fg);
+        p.setFont(FluentTheme::iconFont(10));
+        p.drawText(rect(), Qt::AlignCenter, QString(m_glyph));
+    }
+
+private:
+    QChar m_glyph;
+    bool m_isClose = false;
+    bool m_hovered = false;
+    bool m_pressed = false;
+};
+
 } // namespace
 
 FluentWindow::FluentWindow(const QString& title, QWidget* parent) : QWidget(parent) {
@@ -62,15 +133,15 @@ FluentWindow::FluentWindow(const QString& title, QWidget* parent) : QWidget(pare
     tbLayout->setContentsMargins(16, 0, 0, 0);
     tbLayout->setSpacing(10);
 
-    tbLayout->addWidget(new BrandIconWidget(m_titleBar));
+    tbLayout->addWidget(new BrandIconWidget(m_titleBar), 0, Qt::AlignVCenter);
 
     m_titleLabel = new QLabel(title, m_titleBar);
     m_titleLabel->setFont(FluentTheme::bodyStrongFont());
-    tbLayout->addWidget(m_titleLabel);
+    tbLayout->addWidget(m_titleLabel, 0, Qt::AlignVCenter);
 
     m_statusBadge = new FluentBadge(QStringLiteral("被控端就绪"), FluentBadge::Success, m_titleBar);
     m_statusBadge->setShowDot(true);
-    tbLayout->addWidget(m_statusBadge);
+    tbLayout->addWidget(m_statusBadge, 0, Qt::AlignVCenter);
 
     tbLayout->addStretch(1);
 
@@ -83,20 +154,23 @@ FluentWindow::FluentWindow(const QString& title, QWidget* parent) : QWidget(pare
         const bool nowDark = FluentTheme::instance().isDark();
         cfg.setThemeMode(nowDark ? ThemeMode::Light : ThemeMode::Dark);
     });
-    tbLayout->addWidget(m_themeBtn);
+    tbLayout->addWidget(m_themeBtn, 0, Qt::AlignVCenter);
 
-    auto makeCaptionBtn = [&](QChar glyph, const QString& tip) {
-        auto* btn = new FluentButton({}, FluentButton::Subtle, m_titleBar);
-        btn->setCompact(true);
-        btn->setIconGlyph(glyph);
-        btn->setFixedSize(46, 44);
-        btn->setToolTip(tip);
-        return btn;
-    };
+    // Dedicated 0-spacing Win11 caption button cluster flush to top-right
+    auto* captionCluster = new QHBoxLayout();
+    captionCluster->setContentsMargins(0, 0, 0, 0);
+    captionCluster->setSpacing(0);
 
-    m_minBtn = makeCaptionBtn(FluentIcon::Minimize, QStringLiteral("最小化"));
-    m_maxBtn = makeCaptionBtn(FluentIcon::Maximize, QStringLiteral("最大化"));
-    m_closeBtn = makeCaptionBtn(FluentIcon::Close, QStringLiteral("关闭"));
+    auto* minBtn = new Win11CaptionButton(FluentIcon::Minimize, false, m_titleBar);
+    minBtn->setToolTip(QStringLiteral("最小化"));
+    auto* maxBtn = new Win11CaptionButton(FluentIcon::Maximize, false, m_titleBar);
+    maxBtn->setToolTip(QStringLiteral("最大化"));
+    auto* closeBtn = new Win11CaptionButton(FluentIcon::Close, true, m_titleBar);
+    closeBtn->setToolTip(QStringLiteral("关闭"));
+
+    m_minBtn = minBtn;
+    m_maxBtn = maxBtn;
+    m_closeBtn = closeBtn;
 
     connect(m_minBtn, &QAbstractButton::clicked, this, &QWidget::showMinimized);
     connect(m_maxBtn, &QAbstractButton::clicked, this, [this]() {
@@ -105,9 +179,10 @@ FluentWindow::FluentWindow(const QString& title, QWidget* parent) : QWidget(pare
     });
     connect(m_closeBtn, &QAbstractButton::clicked, this, &QWidget::close);
 
-    tbLayout->addWidget(m_minBtn);
-    tbLayout->addWidget(m_maxBtn);
-    tbLayout->addWidget(m_closeBtn);
+    captionCluster->addWidget(m_minBtn, 0, Qt::AlignTop);
+    captionCluster->addWidget(m_maxBtn, 0, Qt::AlignTop);
+    captionCluster->addWidget(m_closeBtn, 0, Qt::AlignTop);
+    tbLayout->addLayout(captionCluster);
 
     rootLayout->addWidget(m_titleBar);
 
@@ -180,13 +255,20 @@ void FluentWindow::applyThemeColors() {
     const auto& pal = FluentTheme::instance().palette();
     m_titleLabel->setStyleSheet(QStringLiteral("color: %1;").arg(pal.textPrimary.name(QColor::HexArgb)));
     m_themeBtn->setIconGlyph(pal.dark ? FluentIcon::Sun : FluentIcon::Moon);
-    m_closeBtn->setVariant(FluentButton::Subtle);
 }
 
 void FluentWindow::refreshWin11Backdrop() {
     const auto& theme = FluentTheme::instance();
     Win11WindowHelper::applyBackdrop(this, theme.isDark(), theme.backdropMode());
     update();
+}
+
+bool FluentWindow::event(QEvent* ev) {
+    if (ev->type() == QEvent::WinIdChange) {
+        Win11WindowHelper::enableFramelessNativeEffects(this);
+        refreshWin11Backdrop();
+    }
+    return QWidget::event(ev);
 }
 
 void FluentWindow::showEvent(QShowEvent* event) {
@@ -206,9 +288,10 @@ void FluentWindow::changeEvent(QEvent* event) {
 }
 
 void FluentWindow::updateMaximizeIcon() {
-    if (!m_maxBtn) return;
-    m_maxBtn->setIconGlyph(isMaximized() ? FluentIcon::Restore : FluentIcon::Maximize);
-    m_maxBtn->setToolTip(isMaximized() ? QStringLiteral("向下还原") : QStringLiteral("最大化"));
+    if (auto* maxBtn = static_cast<Win11CaptionButton*>(m_maxBtn)) {
+        maxBtn->setGlyph(isMaximized() ? FluentIcon::Restore : FluentIcon::Maximize);
+        maxBtn->setToolTip(isMaximized() ? QStringLiteral("向下还原") : QStringLiteral("最大化"));
+    }
 }
 
 void FluentWindow::paintEvent(QPaintEvent*) {
@@ -245,10 +328,23 @@ bool FluentWindow::nativeEvent(const QByteArray& eventType, void* message, qintp
                         params->rgrc[0] = mi.rcWork;
                     }
                 }
-                *result = 0;
+            }
+            *result = 0;
+            return true;
+        }
+
+        case WM_NCACTIVATE: {
+            // Suppress DefWindowProc from painting classic Win32 titlebar & duplicate Min/Max/Close buttons (QTBUG-127116)
+            if (!IsIconic(msg->hwnd)) {
+                *result = TRUE;
                 return true;
             }
             break;
+        }
+
+        case WM_NCPAINT: {
+            *result = 0;
+            return true;
         }
 
         case WM_NCHITTEST: {
@@ -259,7 +355,7 @@ bool FluentWindow::nativeEvent(const QByteArray& eventType, void* message, qintp
             RECT winRect{};
             GetWindowRect(msg->hwnd, &winRect);
 
-            const int borderPx = static_cast<int>(6 * dpr);
+            const int borderPx = static_cast<int>(5 * dpr);
             const bool maximized = IsZoomed(msg->hwnd);
 
             if (!maximized) {

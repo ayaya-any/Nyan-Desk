@@ -63,10 +63,13 @@ QColor Win11WindowHelper::systemAccentColor() {
 void Win11WindowHelper::enableFramelessNativeEffects(QWidget* widget) {
     if (!widget) return;
     HWND hwnd = reinterpret_cast<HWND>(widget->winId());
-    if (!hwnd) return;
+    if (!hwnd || !IsWindow(hwnd)) return;
 
     LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-    style |= WS_THICKFRAME | WS_CAPTION | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU;
+    // Keep WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX for Win11 Mica,
+    // rounded corners, drop shadow, and Aero Snap, while clearing WS_SYSMENU so Windows/DWM
+    // never renders duplicate native Min/Max/Close icons over our custom titlebar buttons.
+    style = (style & ~WS_SYSMENU) | WS_THICKFRAME | WS_CAPTION | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
     SetWindowLongPtrW(hwnd, GWL_STYLE, style);
 
     // Ensure rounded corners on Windows 11
@@ -74,13 +77,13 @@ void Win11WindowHelper::enableFramelessNativeEffects(QWidget* widget) {
     DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &cornerPref, sizeof(cornerPref));
 
     SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
-                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
 }
 
 bool Win11WindowHelper::applyBackdrop(QWidget* widget, bool darkMode, BackdropMode backdrop) {
     if (!widget) return false;
     HWND hwnd = reinterpret_cast<HWND>(widget->winId());
-    if (!hwnd) return false;
+    if (!hwnd || !IsWindow(hwnd)) return false;
 
     const BOOL darkFlag = darkMode ? TRUE : FALSE;
     DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &darkFlag, sizeof(darkFlag));

@@ -24,6 +24,7 @@ public:
     void refreshWin11Backdrop();
 
 protected:
+    bool event(QEvent* event) override;
     void paintEvent(QPaintEvent* event) override;
     bool nativeEvent(const QByteArray& eventType, void* message, qintptr* result) override;
     void changeEvent(QEvent* event) override;
@@ -37,9 +38,9 @@ private:
     QLabel* m_titleLabel = nullptr;
     FluentBadge* m_statusBadge = nullptr;
     FluentButton* m_themeBtn = nullptr;
-    FluentButton* m_minBtn = nullptr;
-    FluentButton* m_maxBtn = nullptr;
-    FluentButton* m_closeBtn = nullptr;
+    QAbstractButton* m_minBtn = nullptr;
+    QAbstractButton* m_maxBtn = nullptr;
+    QAbstractButton* m_closeBtn = nullptr;
 
     QWidget* m_navRail = nullptr;
     QVBoxLayout* m_navTopLayout = nullptr;
