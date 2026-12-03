@@ -62,8 +62,25 @@ RemoteSessionWindow::RemoteSessionWindow(const QString& host,
                                          const SessionConfigMsg& initialConfig,
                                          QWidget* parent)
     : QWidget(parent) {
-    setAttribute(Qt::WA_DeleteOnClose, true);
     setWindowTitle(QStringLiteral("Nyan-Desk · 正在连接 %1:%2").arg(host).arg(port));
+    initUiAndSignals();
+    m_session->connectToHost(host, port, password, initialConfig);
+}
+
+RemoteSessionWindow::RemoteSessionWindow(RendezvousClient* rendezvous,
+                                         const QString& targetDeviceId,
+                                         const QString& password,
+                                         const SessionConfigMsg& initialConfig,
+                                         bool preferP2p,
+                                         QWidget* parent)
+    : QWidget(parent) {
+    setWindowTitle(QStringLiteral("Nyan-Desk · 正在连接设备 %1").arg(targetDeviceId));
+    initUiAndSignals();
+    m_session->connectViaRendezvous(rendezvous, targetDeviceId, password, initialConfig, preferP2p);
+}
+
+void RemoteSessionWindow::initUiAndSignals() {
+    setAttribute(Qt::WA_DeleteOnClose, true);
     resize(1280, 780);
     setMinimumSize(800, 520);
 
@@ -108,8 +125,6 @@ RemoteSessionWindow::RemoteSessionWindow(const QString& host,
             m_fileDialog->queueLocalUploads(paths);
         }
     });
-
-    m_session->connectToHost(host, port, password, initialConfig);
 }
 
 RemoteSessionWindow::~RemoteSessionWindow() {
@@ -270,9 +285,11 @@ bool RemoteSessionWindow::eventFilter(QObject* watched, QEvent* event) {
 }
 
 void RemoteSessionWindow::onAuthenticated(const QString& remoteHostName, const QVector<MonitorInfo>& monitors) {
-    setWindowTitle(QStringLiteral("Nyan-Desk · %1 (%2:%3)")
-                       .arg(remoteHostName, m_session->hostAddress())
-                       .arg(m_session->hostPort()));
+    const QString endpointDesc = m_session->hostPort() > 0
+                                     ? QStringLiteral("%1:%2").arg(m_session->hostAddress()).arg(m_session->hostPort())
+                                     : QStringLiteral("ID %1").arg(m_session->hostAddress());
+    setWindowTitle(QStringLiteral("Nyan-Desk · %1 (%2 · %3)")
+                       .arg(remoteHostName, endpointDesc, m_session->transportLabel()));
     m_peerLabel->setText(remoteHostName);
     onMonitorsChanged(monitors, m_session->activeMonitor());
 
@@ -282,8 +299,10 @@ void RemoteSessionWindow::onAuthenticated(const QString& remoteHostName, const Q
     m_audioBtn->setEnabled(perms.allowAudio);
 
     positionToolbar();
-    emit sessionConnectedRecord(m_session->hostAddress(), m_session->hostPort(), remoteHostName, m_session->remoteDeviceId());
-    FluentToast::showMessage(this, QStringLiteral("已通过 AES-256-GCM 加密连接至 %1").arg(remoteHostName), FluentToast::Success);
+    if (m_session->hostPort() > 0) {
+        emit sessionConnectedRecord(m_session->hostAddress(), m_session->hostPort(), remoteHostName, m_session->remoteDeviceId());
+    }
+    FluentToast::showMessage(this, QStringLiteral("已通过 %1 (AES-256-GCM) 连接至 %2").arg(m_session->transportLabel(), remoteHostName), FluentToast::Success);
 }
 
 void RemoteSessionWindow::onAuthFailed(const QString& reason) {
@@ -313,8 +332,8 @@ void RemoteSessionWindow::onMonitorsChanged(const QVector<MonitorInfo>& monitors
 }
 
 void RemoteSessionWindow::onStatsUpdated(const SessionStats& stats) {
-    const QString text = QStringLiteral("%1 · %2 FPS · %3 ms · %4 Mbps")
-                             .arg(stats.codecName)
+    const QString text = QStringLiteral("%1 · %2 · %3 FPS · %4 ms · %5 Mbps")
+                             .arg(stats.transportLabel, stats.codecName)
                              .arg(static_cast<int>(stats.fps))
                              .arg(stats.rttMs)
                              .arg(stats.mbps, 0, 'f', 1);

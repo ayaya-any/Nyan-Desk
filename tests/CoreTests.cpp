@@ -5,13 +5,16 @@
 #include "core/AppSettings.h"
 #include "core/Crypto.h"
 #include "core/Protocol.h"
+#include "network/ReliableUdpChannel.h"
 #include "network/RemoteClientSession.h"
 #include "network/RemoteHostServer.h"
+#include "network/RendezvousClient.h"
 #include "ui/MainWindow.h"
 #include "ui/fluent/FluentTheme.h"
 
 #include <QDir>
 #include <QFile>
+#include <QProcess>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QtTest/QtTest>
@@ -25,6 +28,7 @@ class CoreTests : public QObject {
 private slots:
     void initTestCase() {
         qRegisterMetaType<MsgType>("nyandesk::MsgType");
+        qRegisterMetaType<NatType>("nyandesk::NatType");
         qRegisterMetaType<MonitorInfo>("nyandesk::MonitorInfo");
         qRegisterMetaType<QVector<MonitorInfo>>("QVector<nyandesk::MonitorInfo>");
         qRegisterMetaType<SessionStats>("nyandesk::SessionStats");
@@ -388,6 +392,134 @@ private slots:
         cfg.setLanDiscoveryEnabled(true);
         cfg.setThemeMode(ThemeMode::System);
         cfg.setBackdropMode(BackdropMode::Mica);
+    }
+
+    void testReliableUdpHolePunchAndStream() {
+        ReliableUdpChannel peerA, peerB;
+        const uint16_t portA = peerA.localPort();
+        const uint16_t portB = peerB.localPort();
+        QVERIFY(portA > 0 && portB > 0);
+
+        QSignalSpy spyA(&peerA, &ReliableUdpChannel::punchSucceeded);
+        QSignalSpy spyB(&peerB, &ReliableUdpChannel::punchSucceeded);
+
+        const QString token = QStringLiteral("0123456789abcdef0123456789abcdef");
+        peerA.startPunching(token, ReliableUdpChannel::parseEndpoints({QStringLiteral("127.0.0.1:%1").arg(portB)}), 3000);
+        peerB.startPunching(token, ReliableUdpChannel::parseEndpoints({QStringLiteral("127.0.0.1:%1").arg(portA)}), 3000);
+
+        QTRY_VERIFY_WITH_TIMEOUT(spyA.count() >= 1 && spyB.count() >= 1, 3000);
+        QVERIFY(peerA.isEstablished());
+        QVERIFY(peerB.isEstablished());
+
+        // Transfer 120 KB random payload bidirectionally over reliable ARQ UDP stream
+        const QByteArray dataA2B = crypto::randomBytes(120 * 1024);
+        const QByteArray dataB2A = crypto::randomBytes(120 * 1024);
+        QByteArray recvAtB, recvAtA;
+        connect(&peerB, &ReliableUdpChannel::dataReceived, this, [&recvAtB](const QByteArray& b) { recvAtB.append(b); });
+        connect(&peerA, &ReliableUdpChannel::dataReceived, this, [&recvAtA](const QByteArray& b) { recvAtA.append(b); });
+
+        QVERIFY(peerA.writeBytes(dataA2B));
+        QVERIFY(peerB.writeBytes(dataB2A));
+
+        QTRY_VERIFY_WITH_TIMEOUT(recvAtB.size() == dataA2B.size() && recvAtA.size() == dataB2A.size(), 6000);
+        QCOMPARE(recvAtB, dataA2B);
+        QCOMPARE(recvAtA, dataB2A);
+
+        peerA.closeChannel();
+        peerB.closeChannel();
+    }
+
+    void testLiveRustServiceP2pAndRelayEndToEnd() {
+        const QString rustExe = QStringLiteral("E:/Tools/Nyan-Desk/Nyan-Desk-Service/target/release/nyan-desk-service.exe");
+        if (!QFile::exists(rustExe)) {
+            QSKIP("Nyan-Desk-Service release binary not found");
+        }
+
+        const uint16_t sigPort = 29528;
+        const uint16_t stun2Port = 29529;
+        const uint16_t relayPort = 29530;
+        const QString accessKey = QStringLiteral("nyan-e2e-key");
+
+        QProcess serviceProc;
+        serviceProc.start(rustExe, {
+            QStringLiteral("--bind-addr"), QStringLiteral("127.0.0.1"),
+            QStringLiteral("--signal-port"), QString::number(sigPort),
+            QStringLiteral("--stun-primary-port"), QString::number(sigPort),
+            QStringLiteral("--stun-secondary-port"), QString::number(stun2Port),
+            QStringLiteral("--relay-port"), QString::number(relayPort),
+            QStringLiteral("--metrics-bind"), QStringLiteral("0"),
+            QStringLiteral("--access-key"), accessKey
+        });
+        QVERIFY2(serviceProc.waitForStarted(3000), "Failed to launch Rust nyan-desk-service.exe");
+        auto stopService = qScopeGuard([&serviceProc]() {
+            serviceProc.kill();
+            serviceProc.waitForFinished(2000);
+        });
+        QTest::qWait(250);
+
+        auto& cfg = AppSettings::instance();
+        cfg.setHostEnabled(true);
+        cfg.setRequireApproval(false);
+        cfg.setCaptureBackend(CaptureBackend::ForceGdi);
+        const QString pwd = cfg.regenerateTempPassword();
+
+        RemoteHostServer hostServer;
+        RendezvousClient hostRendezvous;
+        hostRendezvous.setDeviceIdOverride(QStringLiteral("888111222"));
+        hostRendezvous.configure(QStringLiteral("127.0.0.1"), sigPort, sigPort, stun2Port, relayPort, accessKey);
+        connect(&hostRendezvous, &RendezvousClient::incomingHostP2pChannel, &hostServer, &RemoteHostServer::attachIncomingP2pChannel);
+        connect(&hostRendezvous, &RendezvousClient::incomingHostRelaySocket, &hostServer, &RemoteHostServer::attachIncomingRelaySocket);
+
+        RendezvousClient clientRendezvous;
+        clientRendezvous.setDeviceIdOverride(QStringLiteral("888333444"));
+        clientRendezvous.configure(QStringLiteral("127.0.0.1"), sigPort, sigPort, stun2Port, relayPort, accessKey);
+
+        hostRendezvous.start();
+        clientRendezvous.start();
+
+        QTRY_VERIFY_WITH_TIMEOUT(hostRendezvous.isRegistered() && clientRendezvous.isRegistered(), 4000);
+        QTRY_VERIFY_WITH_TIMEOUT(hostRendezvous.natType() == NatType::OpenOrCone && clientRendezvous.natType() == NatType::OpenOrCone, 3000);
+        // Ensure both have reported STUN public UDP addr to Rust service
+        hostRendezvous.sendHeartbeatNow();
+        clientRendezvous.sendHeartbeatNow();
+        QTest::qWait(150);
+
+        SessionConfigMsg sc;
+        sc.preferredCodec = VideoCodecType::TileDelta;
+        sc.quality = QualityPreset::Smooth;
+        sc.targetFps = 15;
+        sc.audioEnabled = false;
+        sc.clipboardEnabled = false;
+
+        // 1. Real P2P UDP Hole Punching via Rust Service!
+        {
+            RemoteClientSession p2pClient;
+            QSignalSpy authSpy(&p2pClient, &RemoteClientSession::connectedAndAuthenticated);
+            QSignalSpy frameSpy(&p2pClient, &RemoteClientSession::frameReady);
+            p2pClient.connectViaRendezvous(&clientRendezvous, QStringLiteral("888111222"), pwd, sc, true);
+
+            QVERIFY2(authSpy.wait(6000), "P2P hole punch session failed to authenticate");
+            QCOMPARE(p2pClient.transportLabel(), QStringLiteral("P2P 打洞"));
+            QVERIFY2(frameSpy.wait(6000), "No video frame received over P2P UDP tunnel");
+            p2pClient.disconnectFromHost();
+        }
+
+        // 2. Real TCP Relay Forwarding via Rust Service!
+        {
+            RemoteClientSession relayClient;
+            QSignalSpy authSpy(&relayClient, &RemoteClientSession::connectedAndAuthenticated);
+            QSignalSpy frameSpy(&relayClient, &RemoteClientSession::frameReady);
+            relayClient.connectViaRendezvous(&clientRendezvous, QStringLiteral("888111222"), pwd, sc, false);
+
+            QVERIFY2(authSpy.wait(6000), "Relay session failed to authenticate");
+            QCOMPARE(relayClient.transportLabel(), QStringLiteral("中继转发"));
+            QVERIFY2(frameSpy.wait(6000), "No video frame received over Rust TCP Relay");
+            relayClient.disconnectFromHost();
+        }
+
+        clientRendezvous.stop();
+        hostRendezvous.stop();
+        hostServer.stopListening();
     }
 };
 

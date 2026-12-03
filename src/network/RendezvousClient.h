@@ -1,0 +1,127 @@
+#pragma once
+
+#include "network/ReliableUdpChannel.h"
+
+#include <QHash>
+#include <QObject>
+#include <QTcpSocket>
+#include <QTimer>
+#include <QUdpSocket>
+
+namespace nyandesk {
+
+enum class NatType {
+    Unknown,
+    OpenOrCone,
+    Symmetric,
+};
+
+// Persistent client for Rust Nyan-Desk-Service:
+// - Dual-port UDP STUN / NAT type probing (maintaining a warm NAT-mapped QUdpSocket)
+// - TCP Signaling registration, heartbeat, and 9-digit Device ID rendezvous
+// - Synchronized P2P UDP Hole Punching with automatic TCP Relay Fallback
+class RendezvousClient : public QObject {
+    Q_OBJECT
+public:
+    explicit RendezvousClient(QObject* parent = nullptr);
+    ~RendezvousClient() override;
+
+    void configure(const QString& serverHost,
+                   uint16_t signalPort,
+                   uint16_t stunPrimaryPort,
+                   uint16_t stunSecondaryPort,
+                   uint16_t relayPort,
+                   const QString& accessKey);
+    void start();
+    void stop();
+    void setDeviceIdOverride(const QString& deviceId) { m_deviceIdOverride = deviceId; }
+
+    bool isRegistered() const { return m_registered; }
+    QString statusText() const { return m_statusText; }
+    QString publicUdpAddr() const { return m_publicUdpAddr; }
+    NatType natType() const { return m_natType; }
+    QString natTypeLabel() const;
+
+    // Controller calls this to initiate P2P hole punch / Relay connection to a 9-digit device ID
+    void requestConnect(const QString& targetDeviceId, bool preferP2p);
+
+    // Notify server of current host status changes immediately
+    void sendHeartbeatNow();
+
+    // Builds the 40-byte NYRL binary handshake for the Rust relay server
+    static QByteArray buildRelayHandshake(bool isClientRole, const QString& sessionToken);
+    static QString hashAccessKey(const QString& accessKey);
+
+signals:
+    void registrationChanged(bool registered, const QString& statusText, nyandesk::NatType natType);
+    void connectFailed(const QString& targetDeviceId, const QString& error);
+
+    // Host-side incoming connections delivered via P2P UDP punch or TCP Relay
+    void incomingHostP2pChannel(nyandesk::ReliableUdpChannel* channel);
+    void incomingHostRelaySocket(QTcpSocket* socket);
+
+    // Client-side outgoing connections established via P2P UDP punch or TCP Relay
+    void outgoingStatusUpdate(const QString& text);
+    void outgoingP2pConnected(const QString& sessionToken, nyandesk::ReliableUdpChannel* channel);
+    void outgoingRelayConnected(const QString& sessionToken, QTcpSocket* socket, const QString& reason);
+
+private slots:
+    void onSignalConnected();
+    void onSignalReadyRead();
+    void onSignalDisconnected();
+    void onSignalError(QAbstractSocket::SocketError err);
+    void onReconnectTick();
+    void onHeartbeatTick();
+    void onStunReadyRead();
+
+private:
+    void sendSignalJson(const QJsonObject& obj);
+    void handleServerSignal(const QJsonObject& obj);
+    void ensureWarmUdpSocket();
+    void probeStun();
+    QUdpSocket* takeWarmUdpSocket();
+
+    void startPunchSession(const QString& sessionToken,
+                           bool isHostRole,
+                           const QString& peerPublicUdp,
+                           const QStringList& peerLocalUdps,
+                           int timeoutMs);
+    void startRelayPairing(const QString& sessionToken,
+                           bool isHostRole,
+                           uint16_t relayPort,
+                           const QString& reason);
+
+    QString m_serverHost;
+    uint16_t m_signalPort = 19528;
+    uint16_t m_stunPrimaryPort = 19528;
+    uint16_t m_stunSecondaryPort = 19529;
+    uint16_t m_relayPort = 19530;
+    QString m_accessKey;
+    QString m_deviceIdOverride;
+
+    bool m_running = false;
+    bool m_registered = false;
+    QString m_statusText;
+    QString m_observedIp;
+
+    QTcpSocket* m_signalSocket = nullptr;
+    QByteArray m_signalRecvBuf;
+    QTimer* m_reconnectTimer = nullptr;
+    QTimer* m_heartbeatTimer = nullptr;
+
+    // Warm STUN-mapped UDP socket ready to hand straight into ReliableUdpChannel for NAT hole punching
+    QUdpSocket* m_warmUdp = nullptr;
+    QHostAddress m_resolvedServerIp;
+    uint64_t m_stunTxPrimary = 0;
+    uint64_t m_stunTxSecondary = 0;
+    QString m_primaryMappedAddr;
+    QString m_secondaryMappedAddr;
+    QString m_publicUdpAddr;
+    NatType m_natType = NatType::Unknown;
+    uint64_t m_nextTxId = 1;
+
+    // Active pending punch channels keyed by sessionToken
+    QHash<QString, ReliableUdpChannel*> m_pendingPunches;
+};
+
+} // namespace nyandesk

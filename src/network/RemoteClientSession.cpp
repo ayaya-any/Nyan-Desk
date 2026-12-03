@@ -29,6 +29,31 @@ RemoteClientSession::~RemoteClientSession() {
     disconnectFromHost();
 }
 
+void RemoteClientSession::attachConnection(SecureConnection* conn) {
+    m_conn = conn;
+    m_fileTransfer = new FileTransferManager(
+        [this](MsgType type, const QByteArray& payload) -> bool {
+            return m_conn && m_conn->sendMessage(type, payload);
+        },
+        this);
+    m_fileTransfer->setAllowIncomingOps(true);
+
+    connect(m_conn, &SecureConnection::connected, this, [this]() {
+        emit statusTextChanged(QStringLiteral("已建立 %1 通道，正在进行 ECDH-P256 安全握手...").arg(m_conn->transportLabel()));
+    });
+    connect(m_conn, &SecureConnection::messageReceived, this, &RemoteClientSession::onMessageReceived);
+    connect(m_conn, &SecureConnection::disconnected, this, &RemoteClientSession::onDisconnected);
+    connect(m_conn, &SecureConnection::errorOccurred, this, &RemoteClientSession::onSocketError);
+}
+
+void RemoteClientSession::detachRendezvousSignals() {
+    m_waitingRendezvous = false;
+    if (m_rendezvous) {
+        disconnect(m_rendezvous, nullptr, this, nullptr);
+        m_rendezvous.clear();
+    }
+}
+
 void RemoteClientSession::connectToHost(const QString& host,
                                         uint16_t port,
                                         const QString& password,
@@ -42,27 +67,76 @@ void RemoteClientSession::connectToHost(const QString& host,
     m_config = initialConfig;
 
     auto* socket = new QTcpSocket();
-    m_conn = new SecureConnection(socket, this);
-    m_fileTransfer = new FileTransferManager(
-        [this](MsgType type, const QByteArray& payload) -> bool {
-            return m_conn && m_conn->sendMessage(type, payload);
-        },
-        this);
-    m_fileTransfer->setAllowIncomingOps(true);
+    attachConnection(new SecureConnection(socket, TransportKind::DirectTcp, this));
 
-    connect(m_conn, &SecureConnection::connected, this, [this]() {
-        emit statusTextChanged(QStringLiteral("已建立连接，正在进行 ECDH-P256 安全握手..."));
-    });
-    connect(m_conn, &SecureConnection::messageReceived, this, &RemoteClientSession::onMessageReceived);
-    connect(m_conn, &SecureConnection::disconnected, this, &RemoteClientSession::onDisconnected);
-    connect(m_conn, &SecureConnection::errorOccurred, this, &RemoteClientSession::onSocketError);
-
-    emit statusTextChanged(QStringLiteral("正在连接 %1:%2 ...").arg(m_host).arg(m_port));
+    emit statusTextChanged(QStringLiteral("正在直连 %1:%2 ...").arg(m_host).arg(m_port));
     socket->connectToHost(m_host, m_port);
+}
+
+void RemoteClientSession::connectViaRendezvous(RendezvousClient* rendezvous,
+                                               const QString& targetDeviceId,
+                                               const QString& password,
+                                               const SessionConfigMsg& initialConfig,
+                                               bool preferP2p) {
+    disconnectFromHost();
+    m_manualDisconnect = false;
+    m_authenticated = false;
+    m_host = targetDeviceId.trimmed();
+    m_port = 0;
+    m_password = password;
+    m_config = initialConfig;
+
+    if (!rendezvous || !rendezvous->isRegistered()) {
+        QTimer::singleShot(0, this, [this]() {
+            emit authFailed(QStringLiteral("中继/打洞服务未在线，请先在设置中配置并启用 Nyan-Desk-Service"));
+        });
+        return;
+    }
+
+    m_rendezvous = rendezvous;
+    m_waitingRendezvous = true;
+
+    connect(rendezvous, &RendezvousClient::outgoingStatusUpdate, this, [this](const QString& txt) {
+        if (m_waitingRendezvous) {
+            emit statusTextChanged(txt);
+        }
+    });
+
+    connect(rendezvous, &RendezvousClient::connectFailed, this, [this](const QString&, const QString& err) {
+        if (!m_waitingRendezvous) return;
+        detachRendezvousSignals();
+        emit authFailed(err);
+    });
+
+    connect(rendezvous, &RendezvousClient::outgoingP2pConnected, this, [this](const QString&, ReliableUdpChannel* ch) {
+        if (!m_waitingRendezvous) {
+            ch->closeChannel();
+            ch->deleteLater();
+            return;
+        }
+        detachRendezvousSignals();
+        attachConnection(new SecureConnection(ch, this));
+        emit statusTextChanged(QStringLiteral("P2P UDP 打洞成功！正在进行 ECDH-P256 安全握手..."));
+    });
+
+    connect(rendezvous, &RendezvousClient::outgoingRelayConnected, this, [this](const QString&, QTcpSocket* sock, const QString&) {
+        if (!m_waitingRendezvous) {
+            sock->abort();
+            sock->deleteLater();
+            return;
+        }
+        detachRendezvousSignals();
+        attachConnection(new SecureConnection(sock, TransportKind::RelayTcp, this));
+        emit statusTextChanged(QStringLiteral("已接入加密中继通道，正在进行 ECDH-P256 安全握手..."));
+    });
+
+    emit statusTextChanged(QStringLiteral("正在通过中继服务查找设备 %1 ...").arg(m_host));
+    rendezvous->requestConnect(m_host, preferP2p);
 }
 
 void RemoteClientSession::disconnectFromHost() {
     m_manualDisconnect = true;
+    detachRendezvousSignals();
     m_pingTimer->stop();
     m_statsTimer->stop();
 
@@ -327,6 +401,7 @@ void RemoteClientSession::onStatsTimer() {
     st.fps = static_cast<double>(m_framesThisSecond);
     st.mbps = (static_cast<double>(deltaBytes) * 8.0) / 1'000'000.0;
     st.codecName = m_lastCodecName.isEmpty() ? QStringLiteral("准备中") : m_lastCodecName;
+    st.transportLabel = m_conn ? m_conn->transportLabel() : QStringLiteral("TCP");
     st.videoWidth = m_lastVideoW;
     st.videoHeight = m_lastVideoH;
     m_framesThisSecond = 0;

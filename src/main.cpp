@@ -3,6 +3,7 @@
 #include "core/Protocol.h"
 #include "network/LanDiscovery.h"
 #include "network/RemoteClientSession.h"
+#include "network/RendezvousClient.h"
 #include "transfer/FileTransferManager.h"
 #include "ui/MainWindow.h"
 #include "ui/fluent/FluentTheme.h"
@@ -20,6 +21,7 @@ int main(int argc, char* argv[]) {
     app.setApplicationVersion(QStringLiteral("1.0.0"));
 
     qRegisterMetaType<nyandesk::MsgType>("nyandesk::MsgType");
+    qRegisterMetaType<nyandesk::NatType>("nyandesk::NatType");
     qRegisterMetaType<nyandesk::MonitorInfo>("nyandesk::MonitorInfo");
     qRegisterMetaType<QVector<nyandesk::MonitorInfo>>("QVector<nyandesk::MonitorInfo>");
     qRegisterMetaType<nyandesk::DiscoveredPeer>("nyandesk::DiscoveredPeer");

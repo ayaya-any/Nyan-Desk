@@ -74,6 +74,10 @@ set(NYANDESK_CORE_SOURCES
     src/transfer/FileTransferManager.h
     src/transfer/FileTransferManager.cpp
 
+    src/network/ReliableUdpChannel.h
+    src/network/ReliableUdpChannel.cpp
+    src/network/RendezvousClient.h
+    src/network/RendezvousClient.cpp
     src/network/SecureConnection.h
     src/network/SecureConnection.cpp
     src/network/LanDiscovery.h

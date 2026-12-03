@@ -2,6 +2,7 @@
 
 #include "network/LanDiscovery.h"
 #include "network/RemoteHostServer.h"
+#include "network/RendezvousClient.h"
 #include "ui/fluent/FluentWindow.h"
 
 #include <QGridLayout>
@@ -36,6 +37,7 @@ private:
     void setupTrayIcon();
 
     void refreshHostInfoDisplay();
+    void applyServiceConfig();
     void rebuildLanGrid();
     void rebuildHistoryGrid();
     void rebuildSessionsList();
@@ -43,6 +45,7 @@ private:
 
     RemoteHostServer* m_hostServer = nullptr;
     LanDiscovery* m_lanDiscovery = nullptr;
+    RendezvousClient* m_rendezvous = nullptr;
     QSystemTrayIcon* m_trayIcon = nullptr;
     bool m_quitting = false;
 
@@ -55,6 +58,7 @@ private:
     bool m_tempPwdVisible = true;
     FluentToggleSwitch* m_hostSwitch = nullptr;
     FluentBadge* m_hostCardBadge = nullptr;
+    FluentBadge* m_serviceStatusBadge = nullptr;
 
     FluentLineEdit* m_targetAddrEdit = nullptr;
     FluentLineEdit* m_targetPwdEdit = nullptr;

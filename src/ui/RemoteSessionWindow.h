@@ -21,6 +21,12 @@ public:
                         const QString& password,
                         const SessionConfigMsg& initialConfig,
                         QWidget* parent = nullptr);
+    RemoteSessionWindow(RendezvousClient* rendezvous,
+                        const QString& targetDeviceId,
+                        const QString& password,
+                        const SessionConfigMsg& initialConfig,
+                        bool preferP2p,
+                        QWidget* parent = nullptr);
     ~RemoteSessionWindow() override;
 
 signals:
@@ -42,6 +48,7 @@ private slots:
     void onStatsUpdated(const nyandesk::SessionStats& stats);
 
 private:
+    void initUiAndSignals();
     void buildFloatingToolbar();
     void positionToolbar();
     void updateToolbarVisibility(bool expanded);

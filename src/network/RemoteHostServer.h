@@ -29,12 +29,19 @@ struct ActiveHostSessionInfo {
     SessionPermissions permissions;
     QString activeBackend;
     VideoCodecType activeCodec = VideoCodecType::TileDelta;
+    QString transportLabel;
 };
 
 class HostClientSession : public QObject {
     Q_OBJECT
 public:
-    HostClientSession(uint64_t sessionId, QTcpSocket* socket, QObject* parent = nullptr);
+    HostClientSession(uint64_t sessionId,
+                      QTcpSocket* socket,
+                      TransportKind transportKind = TransportKind::DirectTcp,
+                      QObject* parent = nullptr);
+    HostClientSession(uint64_t sessionId,
+                      ReliableUdpChannel* udpChannel,
+                      QObject* parent = nullptr);
     ~HostClientSession() override;
 
     uint64_t sessionId() const { return m_sessionId; }
@@ -58,6 +65,7 @@ private slots:
 
 private:
     void sendServerHello();
+    void initSession();
     void handleClientHello(const QByteArray& payload);
     void finalizeAuth(bool accepted, const SessionPermissions& perms, const QString& errorMsg);
     void startMediaWorkers();
@@ -111,6 +119,10 @@ public:
     void updateSessionPermissions(uint64_t sessionId, const SessionPermissions& perms);
     QVector<ActiveHostSessionInfo> activeSessions() const;
 
+    // Attach incoming connections established via Rust Nyan-Desk-Service (P2P UDP punch or TCP Relay)
+    void attachIncomingRelaySocket(QTcpSocket* socket);
+    void attachIncomingP2pChannel(ReliableUdpChannel* channel);
+
 signals:
     void listeningStateChanged(bool listening, uint16_t port);
     void approvalRequested(uint64_t sessionId, const QString& clientName, const QString& peerIp);
@@ -121,6 +133,7 @@ private slots:
     void onLocalClipboardChanged();
 
 private:
+    void registerSession(HostClientSession* session);
     QTcpServer* m_server = nullptr;
     QHash<uint64_t, HostClientSession*> m_sessions;
     uint64_t m_nextSessionId = 1;

@@ -4,11 +4,13 @@
 #include "codec/VideoCodec.h"
 #include "core/Crypto.h"
 #include "core/Protocol.h"
+#include "network/RendezvousClient.h"
 #include "network/SecureConnection.h"
 #include "transfer/FileTransferManager.h"
 
 #include <QImage>
 #include <QObject>
+#include <QPointer>
 #include <QTimer>
 #include <memory>
 
@@ -19,6 +21,7 @@ struct SessionStats {
     double fps = 0.0;
     double mbps = 0.0;
     QString codecName;
+    QString transportLabel;
     int videoWidth = 0;
     int videoHeight = 0;
 };
@@ -33,6 +36,11 @@ public:
                        uint16_t port,
                        const QString& password,
                        const SessionConfigMsg& initialConfig);
+    void connectViaRendezvous(RendezvousClient* rendezvous,
+                              const QString& targetDeviceId,
+                              const QString& password,
+                              const SessionConfigMsg& initialConfig,
+                              bool preferP2p = true);
     void disconnectFromHost();
     bool isAuthenticated() const { return m_authenticated; }
 
@@ -40,6 +48,7 @@ public:
     uint16_t hostPort() const { return m_port; }
     QString remoteHostName() const { return m_remoteHostName; }
     QString remoteDeviceId() const { return m_remoteDeviceId; }
+    QString transportLabel() const { return m_conn ? m_conn->transportLabel() : QStringLiteral("连接中"); }
     SessionPermissions permissions() const { return m_permissions; }
     QVector<MonitorInfo> monitors() const { return m_monitors; }
     int activeMonitor() const { return m_activeMonitor; }
@@ -78,6 +87,8 @@ private slots:
     void onLocalClipboardChanged();
 
 private:
+    void attachConnection(SecureConnection* conn);
+    void detachRendezvousSignals();
     void handleServerHello(const QByteArray& payload);
     void handleAuthResult(const QByteArray& payload);
     void handleVideoFrame(const QByteArray& payload);
@@ -93,6 +104,8 @@ private:
     QVector<MonitorInfo> m_monitors;
     int m_activeMonitor = 0;
 
+    QPointer<RendezvousClient> m_rendezvous;
+    bool m_waitingRendezvous = false;
     SecureConnection* m_conn = nullptr;
     FileTransferManager* m_fileTransfer = nullptr;
     crypto::EcdhKeyPair m_ecdh;

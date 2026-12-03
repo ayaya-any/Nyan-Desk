@@ -16,9 +16,24 @@ namespace nyandesk {
 
 // ==================== HostClientSession ====================
 
-HostClientSession::HostClientSession(uint64_t sessionId, QTcpSocket* socket, QObject* parent)
+HostClientSession::HostClientSession(uint64_t sessionId,
+                                     QTcpSocket* socket,
+                                     TransportKind transportKind,
+                                     QObject* parent)
     : QObject(parent), m_sessionId(sessionId) {
-    m_conn = new SecureConnection(socket, this);
+    m_conn = new SecureConnection(socket, transportKind, this);
+    initSession();
+}
+
+HostClientSession::HostClientSession(uint64_t sessionId,
+                                     ReliableUdpChannel* udpChannel,
+                                     QObject* parent)
+    : QObject(parent), m_sessionId(sessionId) {
+    m_conn = new SecureConnection(udpChannel, this);
+    initSession();
+}
+
+void HostClientSession::initSession() {
     m_peerIp = m_conn->peerAddress();
     m_connectedAtSecs = QDateTime::currentSecsSinceEpoch();
 
@@ -49,6 +64,7 @@ ActiveHostSessionInfo HostClientSession::info() const {
     st.permissions = m_permissions;
     st.activeBackend = m_activeBackendName;
     st.activeCodec = m_activeCodec;
+    st.transportLabel = m_conn ? m_conn->transportLabel() : QStringLiteral("TCP");
     return st;
 }
 
@@ -546,26 +562,52 @@ void RemoteHostServer::onNewConnection() {
     while (m_server->hasPendingConnections()) {
         QTcpSocket* sock = m_server->nextPendingConnection();
         const uint64_t sid = m_nextSessionId++;
-        auto* session = new HostClientSession(sid, sock, this);
-        m_sessions.insert(sid, session);
-
-        connect(session, &HostClientSession::approvalNeeded, this, &RemoteHostServer::approvalRequested);
-        connect(session, &HostClientSession::authenticated, this, [this](uint64_t) {
-            emit sessionsChanged();
-        });
-        connect(session, &HostClientSession::clipboardReceivedFromClient, this, [this](const QString& text) {
-            if (auto* clip = QGuiApplication::clipboard()) {
-                m_lastAppliedClipboardHash = crypto::sha256(text.toUtf8());
-                clip->setText(text);
-            }
-        });
-        connect(session, &HostClientSession::sessionClosed, this, [this](uint64_t closedId) {
-            if (auto* s = m_sessions.take(closedId)) {
-                s->deleteLater();
-            }
-            emit sessionsChanged();
-        });
+        registerSession(new HostClientSession(sid, sock, TransportKind::DirectTcp, this));
     }
+}
+
+void RemoteHostServer::attachIncomingRelaySocket(QTcpSocket* socket) {
+    if (!socket) return;
+    if (!AppSettings::instance().hostEnabled()) {
+        socket->abort();
+        socket->deleteLater();
+        return;
+    }
+    const uint64_t sid = m_nextSessionId++;
+    registerSession(new HostClientSession(sid, socket, TransportKind::RelayTcp, this));
+}
+
+void RemoteHostServer::attachIncomingP2pChannel(ReliableUdpChannel* channel) {
+    if (!channel) return;
+    if (!AppSettings::instance().hostEnabled()) {
+        channel->closeChannel();
+        channel->deleteLater();
+        return;
+    }
+    const uint64_t sid = m_nextSessionId++;
+    registerSession(new HostClientSession(sid, channel, this));
+}
+
+void RemoteHostServer::registerSession(HostClientSession* session) {
+    const uint64_t sid = session->sessionId();
+    m_sessions.insert(sid, session);
+
+    connect(session, &HostClientSession::approvalNeeded, this, &RemoteHostServer::approvalRequested);
+    connect(session, &HostClientSession::authenticated, this, [this](uint64_t) {
+        emit sessionsChanged();
+    });
+    connect(session, &HostClientSession::clipboardReceivedFromClient, this, [this](const QString& text) {
+        if (auto* clip = QGuiApplication::clipboard()) {
+            m_lastAppliedClipboardHash = crypto::sha256(text.toUtf8());
+            clip->setText(text);
+        }
+    });
+    connect(session, &HostClientSession::sessionClosed, this, [this](uint64_t closedId) {
+        if (auto* s = m_sessions.take(closedId)) {
+            s->deleteLater();
+        }
+        emit sessionsChanged();
+    });
 }
 
 void RemoteHostServer::respondToApproval(uint64_t sessionId, bool accepted, const SessionPermissions& perms) {

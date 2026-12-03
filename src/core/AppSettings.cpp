@@ -107,6 +107,14 @@ void AppSettings::load() {
     m_clipboardSyncEnabled = root.value(QStringLiteral("clipboardSyncEnabled")).toBool(true);
     m_lanDiscoveryEnabled = root.value(QStringLiteral("lanDiscoveryEnabled")).toBool(true);
 
+    m_serviceEnabled = root.value(QStringLiteral("serviceEnabled")).toBool(false);
+    m_serviceHost = root.value(QStringLiteral("serviceHost")).toString(QStringLiteral("127.0.0.1"));
+    m_serviceSignalPort = static_cast<uint16_t>(root.value(QStringLiteral("serviceSignalPort")).toInt(19528));
+    m_serviceStunSecondaryPort = static_cast<uint16_t>(root.value(QStringLiteral("serviceStunSecondaryPort")).toInt(19529));
+    m_serviceRelayPort = static_cast<uint16_t>(root.value(QStringLiteral("serviceRelayPort")).toInt(19530));
+    m_serviceAccessKey = root.value(QStringLiteral("serviceAccessKey")).toString();
+    m_preferP2pPunch = root.value(QStringLiteral("preferP2pPunch")).toBool(true);
+
     m_connections.clear();
     const QJsonArray arr = root.value(QStringLiteral("connections")).toArray();
     for (const auto& v : arr) {
@@ -150,6 +158,14 @@ void AppSettings::save() {
     root[QStringLiteral("audioEnabled")] = m_audioEnabled;
     root[QStringLiteral("clipboardSyncEnabled")] = m_clipboardSyncEnabled;
     root[QStringLiteral("lanDiscoveryEnabled")] = m_lanDiscoveryEnabled;
+
+    root[QStringLiteral("serviceEnabled")] = m_serviceEnabled;
+    root[QStringLiteral("serviceHost")] = m_serviceHost;
+    root[QStringLiteral("serviceSignalPort")] = static_cast<int>(m_serviceSignalPort);
+    root[QStringLiteral("serviceStunSecondaryPort")] = static_cast<int>(m_serviceStunSecondaryPort);
+    root[QStringLiteral("serviceRelayPort")] = static_cast<int>(m_serviceRelayPort);
+    root[QStringLiteral("serviceAccessKey")] = m_serviceAccessKey;
+    root[QStringLiteral("preferP2pPunch")] = m_preferP2pPunch;
 
     QJsonArray arr;
     for (const auto& rec : m_connections) {
@@ -281,6 +297,56 @@ void AppSettings::setClipboardSyncEnabled(bool enabled) {
 void AppSettings::setLanDiscoveryEnabled(bool enabled) {
     if (m_lanDiscoveryEnabled == enabled) return;
     m_lanDiscoveryEnabled = enabled;
+    save();
+    emit settingsChanged();
+}
+
+void AppSettings::setServiceEnabled(bool enabled) {
+    if (m_serviceEnabled == enabled) return;
+    m_serviceEnabled = enabled;
+    save();
+    emit settingsChanged();
+}
+
+void AppSettings::setServiceHost(const QString& host) {
+    const QString trimmed = host.trimmed();
+    if (m_serviceHost == trimmed) return;
+    m_serviceHost = trimmed;
+    save();
+    emit settingsChanged();
+}
+
+void AppSettings::setServiceSignalPort(uint16_t port) {
+    if (m_serviceSignalPort == port || port == 0) return;
+    m_serviceSignalPort = port;
+    save();
+    emit settingsChanged();
+}
+
+void AppSettings::setServiceStunSecondaryPort(uint16_t port) {
+    if (m_serviceStunSecondaryPort == port) return;
+    m_serviceStunSecondaryPort = port;
+    save();
+    emit settingsChanged();
+}
+
+void AppSettings::setServiceRelayPort(uint16_t port) {
+    if (m_serviceRelayPort == port || port == 0) return;
+    m_serviceRelayPort = port;
+    save();
+    emit settingsChanged();
+}
+
+void AppSettings::setServiceAccessKey(const QString& key) {
+    if (m_serviceAccessKey == key) return;
+    m_serviceAccessKey = key;
+    save();
+    emit settingsChanged();
+}
+
+void AppSettings::setPreferP2pPunch(bool prefer) {
+    if (m_preferP2pPunch == prefer) return;
+    m_preferP2pPunch = prefer;
     save();
     emit settingsChanged();
 }

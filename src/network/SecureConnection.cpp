@@ -2,6 +2,7 @@
 #include "core/Logger.h"
 
 #include <QHostAddress>
+#include <QMetaObject>
 #include <QtEndian>
 #include <cstring>
 
@@ -14,14 +15,14 @@ constexpr qsizetype kFrameHeaderSize = 10;    // 4 magic + 2 type + 4 length
 
 } // namespace
 
-SecureConnection::SecureConnection(QTcpSocket* socket, QObject* parent)
-    : QObject(parent), m_socket(socket) {
+SecureConnection::SecureConnection(QTcpSocket* socket, TransportKind kind, QObject* parent)
+    : QObject(parent), m_transportKind(kind), m_socket(socket) {
     if (m_socket) {
         m_socket->setParent(this);
         m_socket->setSocketOption(QAbstractSocket::LowDelayOption, 1);
         m_socket->setSocketOption(QAbstractSocket::KeepAliveOption, 1);
 
-        connect(m_socket, &QTcpSocket::readyRead, this, &SecureConnection::onReadyRead);
+        connect(m_socket, &QTcpSocket::readyRead, this, &SecureConnection::onTcpReadyRead);
         connect(m_socket, &QTcpSocket::bytesWritten, this, [this](qint64) {
             if (m_socket) {
                 m_pendingBytes.store(m_socket->bytesToWrite());
@@ -37,11 +38,34 @@ SecureConnection::SecureConnection(QTcpSocket* socket, QObject* parent)
                 emit errorOccurred(m_socket->errorString());
             }
         });
+
+        // Drain any already-buffered bytes (e.g., ServerHello arriving immediately after relay OK ack)
+        if (m_socket->bytesAvailable() > 0) {
+            QMetaObject::invokeMethod(this, &SecureConnection::onTcpReadyRead, Qt::QueuedConnection);
+        }
+    }
+}
+
+SecureConnection::SecureConnection(ReliableUdpChannel* udpChannel, QObject* parent)
+    : QObject(parent), m_transportKind(TransportKind::P2pUdp), m_udp(udpChannel) {
+    if (m_udp) {
+        m_udp->setParent(this);
+        connect(m_udp, &ReliableUdpChannel::dataReceived, this, &SecureConnection::onUdpDataReceived);
+        connect(m_udp, &ReliableUdpChannel::disconnected, this, &SecureConnection::disconnected);
     }
 }
 
 SecureConnection::~SecureConnection() {
     closeConnection();
+}
+
+QString SecureConnection::transportLabel() const {
+    switch (m_transportKind) {
+        case TransportKind::DirectTcp: return QStringLiteral("直连 TCP");
+        case TransportKind::RelayTcp:  return QStringLiteral("中继转发");
+        case TransportKind::P2pUdp:    return QStringLiteral("P2P 打洞");
+    }
+    return QStringLiteral("TCP");
 }
 
 bool SecureConnection::enableEncryption(const QByteArray& sendKey32,
@@ -58,7 +82,20 @@ bool SecureConnection::enableEncryption(const QByteArray& sendKey32,
 }
 
 bool SecureConnection::isOpen() const {
-    return m_socket && m_socket->state() == QAbstractSocket::ConnectedState;
+    if (m_socket) {
+        return m_socket->state() == QAbstractSocket::ConnectedState;
+    }
+    if (m_udp) {
+        return m_udp->isEstablished();
+    }
+    return false;
+}
+
+qint64 SecureConnection::pendingBytesToWrite() const {
+    if (m_udp) {
+        return m_udp->pendingBytesToWrite();
+    }
+    return m_pendingBytes.load();
 }
 
 QByteArray SecureConnection::buildAad(uint16_t msgType, uint64_t seq) {
@@ -103,11 +140,21 @@ bool SecureConnection::sendMessage(MsgType type, const QByteArray& payload) {
         std::memcpy(frame.data() + kFrameHeaderSize, body.constData(), static_cast<size_t>(body.size()));
     }
 
-    const qint64 written = m_socket->write(frame);
-    if (written > 0) {
-        m_bytesSent.fetch_add(static_cast<uint64_t>(written));
-        m_pendingBytes.store(m_socket->bytesToWrite());
-        return true;
+    if (m_socket) {
+        const qint64 written = m_socket->write(frame);
+        if (written > 0) {
+            m_bytesSent.fetch_add(static_cast<uint64_t>(written));
+            m_pendingBytes.store(m_socket->bytesToWrite());
+            return true;
+        }
+        return false;
+    }
+    if (m_udp) {
+        if (m_udp->writeBytes(frame)) {
+            m_bytesSent.fetch_add(static_cast<uint64_t>(frame.size()));
+            return true;
+        }
+        return false;
     }
     return false;
 }
@@ -120,29 +167,45 @@ void SecureConnection::closeConnection() {
             m_socket->abort();
         }
     }
+    if (m_udp) {
+        m_udp->closeChannel();
+    }
 }
 
 QString SecureConnection::peerAddress() const {
-    if (!m_socket) return {};
-    QHostAddress addr = m_socket->peerAddress();
-    bool ok = false;
-    const quint32 ipv4 = addr.toIPv4Address(&ok);
-    if (ok) {
-        return QHostAddress(ipv4).toString();
+    if (m_socket) {
+        QHostAddress addr = m_socket->peerAddress();
+        bool ok = false;
+        const quint32 ipv4 = addr.toIPv4Address(&ok);
+        return ok ? QHostAddress(ipv4).toString() : addr.toString();
     }
-    return addr.toString();
+    if (m_udp) {
+        return m_udp->peerAddress();
+    }
+    return {};
 }
 
 uint16_t SecureConnection::peerPort() const {
-    return m_socket ? m_socket->peerPort() : 0;
+    if (m_socket) return m_socket->peerPort();
+    if (m_udp) return m_udp->peerPort();
+    return 0;
 }
 
-void SecureConnection::onReadyRead() {
+void SecureConnection::onTcpReadyRead() {
     if (!m_socket) return;
-
     const QByteArray chunk = m_socket->readAll();
-    if (chunk.isEmpty()) return;
+    if (!chunk.isEmpty()) {
+        processIncomingBytes(chunk);
+    }
+}
 
+void SecureConnection::onUdpDataReceived(const QByteArray& chunk) {
+    if (!chunk.isEmpty()) {
+        processIncomingBytes(chunk);
+    }
+}
+
+void SecureConnection::processIncomingBytes(const QByteArray& chunk) {
     m_bytesReceived.fetch_add(static_cast<uint64_t>(chunk.size()));
     m_recvBuffer.append(chunk);
 
@@ -169,7 +232,7 @@ void SecureConnection::onReadyRead() {
 
         const qsizetype totalLen = kFrameHeaderSize + static_cast<qsizetype>(bodyLen);
         if (m_recvBuffer.size() < totalLen) {
-            break; // Wait for more TCP bytes
+            break;
         }
 
         QByteArray body = m_recvBuffer.mid(kFrameHeaderSize, static_cast<qsizetype>(bodyLen));

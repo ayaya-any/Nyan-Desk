@@ -81,6 +81,7 @@ MainWindow::MainWindow(QWidget* parent) : FluentWindow(QStringLiteral("Nyan-Desk
 
     m_hostServer = new RemoteHostServer(this);
     m_lanDiscovery = new LanDiscovery(this);
+    m_rendezvous = new RendezvousClient(this);
 
     addNavPage(FluentIcon::RemoteDesktop, QStringLiteral("远程控制"), buildHomePage());
     m_sessionsNavBtn = addNavPage(FluentIcon::Devices, QStringLiteral("被控会话"), buildSessionsPage());
@@ -93,6 +94,15 @@ MainWindow::MainWindow(QWidget* parent) : FluentWindow(QStringLiteral("Nyan-Desk
     connect(m_hostServer, &RemoteHostServer::sessionsChanged, this, &MainWindow::onHostSessionsChanged);
     connect(m_hostServer, &RemoteHostServer::approvalRequested, this, &MainWindow::onApprovalRequested);
     connect(m_lanDiscovery, &LanDiscovery::peersUpdated, this, &MainWindow::onLanPeersUpdated);
+
+    connect(m_rendezvous, &RendezvousClient::incomingHostP2pChannel, m_hostServer, &RemoteHostServer::attachIncomingP2pChannel);
+    connect(m_rendezvous, &RendezvousClient::incomingHostRelaySocket, m_hostServer, &RemoteHostServer::attachIncomingRelaySocket);
+    connect(m_rendezvous, &RendezvousClient::registrationChanged, this, [this](bool registered, const QString& status, NatType) {
+        if (!m_serviceStatusBadge) return;
+        m_serviceStatusBadge->setText(status);
+        m_serviceStatusBadge->setTone(registered ? FluentBadge::Success : FluentBadge::Neutral);
+        m_serviceStatusBadge->setShowDot(registered);
+    });
 
     auto& cfg = AppSettings::instance();
     connect(&cfg, &AppSettings::appearanceChanged, this, []() {
@@ -112,6 +122,7 @@ MainWindow::MainWindow(QWidget* parent) : FluentWindow(QStringLiteral("Nyan-Desk
         } else {
             m_lanDiscovery->stop();
         }
+        applyServiceConfig();
         refreshHostInfoDisplay();
     });
 
@@ -124,6 +135,7 @@ MainWindow::MainWindow(QWidget* parent) : FluentWindow(QStringLiteral("Nyan-Desk
     if (cfg.lanDiscoveryEnabled()) {
         m_lanDiscovery->start();
     }
+    applyServiceConfig();
 
     refreshHostInfoDisplay();
     rebuildHistoryGrid();
@@ -141,6 +153,10 @@ MainWindow::MainWindow(QWidget* parent) : FluentWindow(QStringLiteral("Nyan-Desk
 }
 
 MainWindow::~MainWindow() {
+    if (m_rendezvous) {
+        m_rendezvous->disconnect(this);
+        m_rendezvous->stop();
+    }
     if (m_lanDiscovery) {
         m_lanDiscovery->disconnect(this);
         m_lanDiscovery->stop();
@@ -148,6 +164,22 @@ MainWindow::~MainWindow() {
     if (m_hostServer) {
         m_hostServer->disconnect(this);
         m_hostServer->stopListening();
+    }
+}
+
+void MainWindow::applyServiceConfig() {
+    if (!m_rendezvous) return;
+    auto& cfg = AppSettings::instance();
+    if (cfg.serviceEnabled() && !cfg.serviceHost().isEmpty()) {
+        m_rendezvous->configure(cfg.serviceHost(),
+                                cfg.serviceSignalPort(),
+                                cfg.serviceSignalPort(),
+                                cfg.serviceStunSecondaryPort(),
+                                cfg.serviceRelayPort(),
+                                cfg.serviceAccessKey());
+        m_rendezvous->start();
+    } else {
+        m_rendezvous->stop();
     }
 }
 
@@ -275,8 +307,11 @@ QWidget* MainWindow::buildHomePage() {
     hostLay->addLayout(pwdRow);
 
     auto* secFooter = new QHBoxLayout();
-    auto* secBadge = new FluentBadge(QStringLiteral("ECDH-P256 + AES-256-GCM 端到端加密"), FluentBadge::Accent, hostCard);
+    secFooter->setSpacing(8);
+    auto* secBadge = new FluentBadge(QStringLiteral("AES-256-GCM"), FluentBadge::Accent, hostCard);
+    m_serviceStatusBadge = new FluentBadge(QStringLiteral("未启用中继服务"), FluentBadge::Neutral, hostCard);
     secFooter->addWidget(secBadge);
+    secFooter->addWidget(m_serviceStatusBadge);
     secFooter->addStretch(1);
     hostLay->addLayout(secFooter);
 
@@ -303,9 +338,9 @@ QWidget* MainWindow::buildHomePage() {
     connTop->addWidget(selfTestBtn);
     connLay->addLayout(connTop);
 
-    connLay->addWidget(makeSecondaryLabel(QStringLiteral("远程主机 IP 或 IP:端口"), connCard, true));
+    connLay->addWidget(makeSecondaryLabel(QStringLiteral("远程设备码 (9位) 或 IP / IP:端口"), connCard, true));
     m_targetAddrEdit = new FluentLineEdit(connCard);
-    m_targetAddrEdit->setPlaceholderText(QStringLiteral("例如 192.168.1.100 或 192.168.1.100:19527"));
+    m_targetAddrEdit->setPlaceholderText(QStringLiteral("输入 9 位设备码（打洞/中继）或 192.168.1.100:19527（直连）"));
     connLay->addWidget(m_targetAddrEdit);
 
     connLay->addWidget(makeSecondaryLabel(QStringLiteral("访问密码（临时密码或无人值守密码）"), connCard, true));
@@ -551,6 +586,69 @@ QWidget* MainWindow::buildSettingsPage() {
         AppSettings::instance().setLanDiscoveryEnabled(on);
     });
     lay->addWidget(new FluentSettingRow(FluentIcon::Wifi, QStringLiteral("局域网设备自动发现"), QStringLiteral("通过 UDP 广播自动发现在线 Nyan-Desk Windows 设备"), lanSw, inner));
+
+    // ---- Relay & NAT Hole-Punching Service (Nyan-Desk-Service) ----
+    lay->addSpacing(10);
+    lay->addWidget(makeSectionHeading(QStringLiteral("中继转发与 P2P 打洞服务 (Nyan-Desk-Service)"), inner));
+
+    auto* svcEnableSw = new FluentToggleSwitch(inner);
+    svcEnableSw->setChecked(cfg.serviceEnabled());
+    connect(svcEnableSw, &QAbstractButton::toggled, this, [](bool on) {
+        AppSettings::instance().setServiceEnabled(on);
+    });
+    lay->addWidget(new FluentSettingRow(FluentIcon::Plug, QStringLiteral("启用 Nyan-Desk-Service 跨网互联"), QStringLiteral("开启后将本机 9 位设备码注册到自建 Rust 服务端，支持公网打洞与加密中继"), svcEnableSw, inner));
+
+    auto* svcHostEdit = new FluentLineEdit(inner);
+    svcHostEdit->setFixedWidth(220);
+    svcHostEdit->setText(cfg.serviceHost());
+    svcHostEdit->setPlaceholderText(QStringLiteral("服务器 IP 或域名"));
+    connect(svcHostEdit, &QLineEdit::editingFinished, this, [this, svcHostEdit]() {
+        AppSettings::instance().setServiceHost(svcHostEdit->text());
+        FluentToast::showMessage(this, QStringLiteral("已更新服务器地址"), FluentToast::Success);
+    });
+    lay->addWidget(new FluentSettingRow(FluentIcon::Devices, QStringLiteral("服务器地址"), QStringLiteral("部署 Nyan-Desk-Service 的主机地址或域名"), svcHostEdit, inner));
+
+    auto* portsWidget = new QWidget(inner);
+    auto* portsLay = new QHBoxLayout(portsWidget);
+    portsLay->setContentsMargins(0, 0, 0, 0);
+    portsLay->setSpacing(6);
+    auto* sigSpin = new QSpinBox(portsWidget);
+    sigSpin->setRange(1024, 65535);
+    sigSpin->setValue(cfg.serviceSignalPort());
+    sigSpin->setPrefix(QStringLiteral("信令 "));
+    sigSpin->setFixedWidth(115);
+    auto* relaySpin = new QSpinBox(portsWidget);
+    relaySpin->setRange(1024, 65535);
+    relaySpin->setValue(cfg.serviceRelayPort());
+    relaySpin->setPrefix(QStringLiteral("中继 "));
+    relaySpin->setFixedWidth(115);
+    connect(sigSpin, &QSpinBox::editingFinished, this, [sigSpin]() {
+        AppSettings::instance().setServiceSignalPort(static_cast<uint16_t>(sigSpin->value()));
+        AppSettings::instance().setServiceStunSecondaryPort(static_cast<uint16_t>(sigSpin->value() + 1));
+    });
+    connect(relaySpin, &QSpinBox::editingFinished, this, [relaySpin]() {
+        AppSettings::instance().setServiceRelayPort(static_cast<uint16_t>(relaySpin->value()));
+    });
+    portsLay->addWidget(sigSpin);
+    portsLay->addWidget(relaySpin);
+    lay->addWidget(new FluentSettingRow(FluentIcon::Settings, QStringLiteral("服务端端口"), QStringLiteral("默认信令/主 STUN 为 19528（次 STUN 自动 +1），中继端口为 19530"), portsWidget, inner));
+
+    auto* keyEdit = new FluentLineEdit(inner);
+    keyEdit->setFixedWidth(220);
+    keyEdit->setPasswordToggleEnabled(true);
+    keyEdit->setText(cfg.serviceAccessKey());
+    keyEdit->setPlaceholderText(QStringLiteral("留空表示无访问密钥"));
+    connect(keyEdit, &QLineEdit::editingFinished, this, [keyEdit]() {
+        AppSettings::instance().setServiceAccessKey(keyEdit->text());
+    });
+    lay->addWidget(new FluentSettingRow(FluentIcon::Lock, QStringLiteral("服务访问密钥 (Access Key)"), QStringLiteral("与 Nyan-Desk-Service 的 --access-key 参数保持一致"), keyEdit, inner));
+
+    auto* p2pSw = new FluentToggleSwitch(inner);
+    p2pSw->setChecked(cfg.preferP2pPunch());
+    connect(p2pSw, &QAbstractButton::toggled, this, [](bool on) {
+        AppSettings::instance().setPreferP2pPunch(on);
+    });
+    lay->addWidget(new FluentSettingRow(FluentIcon::Play, QStringLiteral("优先尝试 P2P UDP 打洞直连"), QStringLiteral("关闭时强制走服务器加密中继；开启时打洞失败也会自动无缝回退中继"), p2pSw, inner));
 
     lay->addStretch(1);
     return wrapInScrollPage(inner);
@@ -855,8 +953,8 @@ void MainWindow::rebuildSessionsList() {
 
         const int64_t dur = std::max<int64_t>(0, now - s.connectedAtSecs);
         const QString codecStr = s.activeCodec == VideoCodecType::H264 ? QStringLiteral("H.264") : QStringLiteral("Tile-Delta");
-        auto* badge = new FluentBadge(QStringLiteral("%1 · %2 · ↑%3 ↓%4 · %5s")
-                                          .arg(codecStr, s.activeBackend, formatTraffic(s.bytesSent), formatTraffic(s.bytesReceived))
+        auto* badge = new FluentBadge(QStringLiteral("%1 · %2 · %3 · ↑%4 ↓%5 · %6s")
+                                          .arg(s.transportLabel, codecStr, s.activeBackend, formatTraffic(s.bytesSent), formatTraffic(s.bytesReceived))
                                           .arg(dur),
                                       FluentBadge::Accent,
                                       card);
@@ -914,18 +1012,7 @@ void MainWindow::onConnectClicked() {
 }
 
 void MainWindow::launchRemoteSession(const QString& addressText, const QString& password) {
-    QString host = addressText.trimmed();
-    uint16_t port = kDefaultListenPort;
-
-    const int colonPos = host.lastIndexOf(QLatin1Char(':'));
-    if (colonPos > 0) {
-        bool ok = false;
-        const int parsed = host.mid(colonPos + 1).toInt(&ok);
-        if (ok && parsed > 0 && parsed <= 65535) {
-            port = static_cast<uint16_t>(parsed);
-            host = host.left(colonPos).trimmed();
-        }
-    }
+    QString raw = addressText.trimmed();
 
     auto& cfg = AppSettings::instance();
     SessionConfigMsg sessionCfg;
@@ -935,7 +1022,39 @@ void MainWindow::launchRemoteSession(const QString& addressText, const QString& 
     sessionCfg.audioEnabled = cfg.audioEnabled();
     sessionCfg.clipboardEnabled = cfg.clipboardSyncEnabled();
 
-    auto* sessionWin = new RemoteSessionWindow(host, port, password, sessionCfg);
+    // Detect 6~12-digit Device ID (with optional spaces like "128 492 301") -> route via Nyan-Desk-Service (P2P + Relay)
+    QString digitsOnly = raw;
+    digitsOnly.remove(QLatin1Char(' '));
+    bool allDigits = !digitsOnly.isEmpty() && digitsOnly.size() >= 6 && digitsOnly.size() <= 12;
+    for (QChar ch : digitsOnly) {
+        if (!ch.isDigit()) {
+            allDigits = false;
+            break;
+        }
+    }
+
+    RemoteSessionWindow* sessionWin = nullptr;
+    if (allDigits && !raw.contains(QLatin1Char('.')) && !raw.contains(QLatin1Char(':'))) {
+        if (!m_rendezvous || !m_rendezvous->isRegistered()) {
+            FluentToast::showMessage(this, QStringLiteral("请先在「设置」中配置并启用 Nyan-Desk-Service 服务器后再使用设备码连接"), FluentToast::Warning, 3500);
+            return;
+        }
+        sessionWin = new RemoteSessionWindow(m_rendezvous, digitsOnly, password, sessionCfg, cfg.preferP2pPunch());
+    } else {
+        QString host = raw;
+        uint16_t port = kDefaultListenPort;
+        const int colonPos = host.lastIndexOf(QLatin1Char(':'));
+        if (colonPos > 0) {
+            bool ok = false;
+            const int parsed = host.mid(colonPos + 1).toInt(&ok);
+            if (ok && parsed > 0 && parsed <= 65535) {
+                port = static_cast<uint16_t>(parsed);
+                host = host.left(colonPos).trimmed();
+            }
+        }
+        sessionWin = new RemoteSessionWindow(host, port, password, sessionCfg);
+    }
+
     connect(sessionWin, &RemoteSessionWindow::sessionConnectedRecord, this,
             [](const QString& h, uint16_t p, const QString& name, const QString& devId) {
                 AppSettings::instance().upsertConnection(h, p, name, devId);

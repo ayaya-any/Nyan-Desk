@@ -101,6 +101,28 @@ public:
     bool lanDiscoveryEnabled() const { return m_lanDiscoveryEnabled; }
     void setLanDiscoveryEnabled(bool enabled);
 
+    // Relay & Hole-Punching Service (Nyan-Desk-Service)
+    bool serviceEnabled() const { return m_serviceEnabled; }
+    void setServiceEnabled(bool enabled);
+
+    QString serviceHost() const { return m_serviceHost; }
+    void setServiceHost(const QString& host);
+
+    uint16_t serviceSignalPort() const { return m_serviceSignalPort; }
+    void setServiceSignalPort(uint16_t port);
+
+    uint16_t serviceStunSecondaryPort() const { return m_serviceStunSecondaryPort; }
+    void setServiceStunSecondaryPort(uint16_t port);
+
+    uint16_t serviceRelayPort() const { return m_serviceRelayPort; }
+    void setServiceRelayPort(uint16_t port);
+
+    QString serviceAccessKey() const { return m_serviceAccessKey; }
+    void setServiceAccessKey(const QString& key);
+
+    bool preferP2pPunch() const { return m_preferP2pPunch; }
+    void setPreferP2pPunch(bool prefer);
+
     // Connection history & favorites
     QVector<ConnectionRecord> connections() const { return m_connections; }
     void upsertConnection(const QString& host, uint16_t port, const QString& alias = {}, const QString& deviceId = {});
@@ -139,6 +161,14 @@ private:
     bool m_audioEnabled = true;
     bool m_clipboardSyncEnabled = true;
     bool m_lanDiscoveryEnabled = true;
+
+    bool m_serviceEnabled = false;
+    QString m_serviceHost = QStringLiteral("127.0.0.1");
+    uint16_t m_serviceSignalPort = 19528;
+    uint16_t m_serviceStunSecondaryPort = 19529;
+    uint16_t m_serviceRelayPort = 19530;
+    QString m_serviceAccessKey;
+    bool m_preferP2pPunch = true;
 
     QVector<ConnectionRecord> m_connections;
 };
