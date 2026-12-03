@@ -1,6 +1,7 @@
 #pragma once
 
 #include "audio/WasapiPlayer.h"
+#include "codec/AudioCodec.h"
 #include "codec/VideoCodec.h"
 #include "core/Crypto.h"
 #include "core/Protocol.h"
@@ -21,7 +22,9 @@ struct SessionStats {
     double fps = 0.0;
     double mbps = 0.0;
     QString codecName;
+    QString audioCodecName;
     QString transportLabel;
+    QString hostFingerprint;
     int videoWidth = 0;
     int videoHeight = 0;
 };
@@ -48,6 +51,7 @@ public:
     uint16_t hostPort() const { return m_port; }
     QString remoteHostName() const { return m_remoteHostName; }
     QString remoteDeviceId() const { return m_remoteDeviceId; }
+    QString remoteIdentityFingerprint() const { return m_remoteIdentityFingerprint; }
     QString transportLabel() const { return m_conn ? m_conn->transportLabel() : QStringLiteral("连接中"); }
     SessionPermissions permissions() const { return m_permissions; }
     QVector<MonitorInfo> monitors() const { return m_monitors; }
@@ -99,6 +103,7 @@ private:
     QString m_password;
     QString m_remoteHostName;
     QString m_remoteDeviceId;
+    QString m_remoteIdentityFingerprint;
     SessionConfigMsg m_config;
     SessionPermissions m_permissions;
     QVector<MonitorInfo> m_monitors;
@@ -115,6 +120,7 @@ private:
 
     std::unique_ptr<IVideoDecoder> m_decoder;
     std::unique_ptr<WasapiPlayer> m_audioPlayer;
+    std::unique_ptr<OpusStereoCodec> m_opusDecoder;
 
     QTimer* m_pingTimer = nullptr;
     QTimer* m_statsTimer = nullptr;
@@ -124,6 +130,7 @@ private:
     int m_lastVideoW = 0;
     int m_lastVideoH = 0;
     QString m_lastCodecName;
+    QString m_lastAudioCodecName;
     QByteArray m_lastClipboardHash;
 };
 

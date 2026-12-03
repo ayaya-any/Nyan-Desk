@@ -4,16 +4,32 @@
 #include <QDateTime>
 #include <QtEndian>
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace nyandesk {
 
 namespace {
 
-QHostAddress normalizeIpv4(const QHostAddress& addr) {
+QHostAddress normalizeAddress(const QHostAddress& addr) {
     bool ok = false;
     const quint32 ipv4 = addr.toIPv4Address(&ok);
     return ok ? QHostAddress(ipv4) : addr;
+}
+
+int endpointPriorityBucket(const QHostAddress& addr) {
+    if (ReliableUdpChannel::isGlobalUnicastIpv6(addr)) return 0; // Global IPv6 first
+    if (addr.protocol() == QAbstractSocket::IPv6Protocol) return 1; // Loopback / ULA IPv6 second
+    return 2; // IPv4 third
+}
+
+int countBits32(uint32_t v) {
+    int count = 0;
+    while (v != 0) {
+        v &= (v - 1);
+        ++count;
+    }
+    return count;
 }
 
 } // namespace
@@ -22,7 +38,10 @@ ReliableUdpChannel::ReliableUdpChannel(QUdpSocket* existingSocket, QObject* pare
     : QObject(parent), m_socket(existingSocket) {
     if (!m_socket) {
         m_socket = new QUdpSocket(this);
-        m_socket->bind(QHostAddress::AnyIPv4, 0);
+        // Prefer dual-stack IPv6+IPv4 bind; gracefully fall back to IPv4-only if IPv6 is disabled
+        if (!m_socket->bind(QHostAddress::Any, 0)) {
+            m_socket->bind(QHostAddress::AnyIPv4, 0);
+        }
     } else {
         m_socket->setParent(this);
         m_socket->disconnect();
@@ -56,21 +75,62 @@ uint16_t ReliableUdpChannel::localPort() const {
 }
 
 QString ReliableUdpChannel::peerAddress() const {
-    return m_peerAddr.isNull() ? QString{} : normalizeIpv4(m_peerAddr).toString();
+    return m_peerAddr.isNull() ? QString{} : normalizeAddress(m_peerAddr).toString();
+}
+
+bool ReliableUdpChannel::isGlobalUnicastIpv6(const QHostAddress& addr) {
+    if (addr.protocol() != QAbstractSocket::IPv6Protocol) return false;
+    if (addr.isNull() || addr.isLoopback() || addr.isLinkLocal() || addr.isMulticast() || addr.isUniqueLocalUnicast()) {
+        return false;
+    }
+    bool isMappedV4 = false;
+    (void)addr.toIPv4Address(&isMappedV4);
+    if (isMappedV4) return false;
+
+    const Q_IPV6ADDR b = addr.toIPv6Address();
+    // 2000::/3 global unicast range
+    return (b[0] & 0xE0) == 0x20;
+}
+
+QString ReliableUdpChannel::formatEndpoint(const QString& ip, uint16_t port) {
+    const QString trimmed = ip.trimmed();
+    if (trimmed.contains(QLatin1Char(':')) && !trimmed.startsWith(QLatin1Char('['))) {
+        return QStringLiteral("[%1]:%2").arg(trimmed).arg(port);
+    }
+    return QStringLiteral("%1:%2").arg(trimmed).arg(port);
 }
 
 QVector<UdpEndpoint> ReliableUdpChannel::parseEndpoints(const QStringList& addrStrings) {
     QVector<UdpEndpoint> out;
     for (const QString& raw : addrStrings) {
         const QString s = raw.trimmed();
-        const int colon = s.lastIndexOf(QLatin1Char(':'));
-        if (colon <= 0) continue;
+        if (s.isEmpty()) continue;
+
+        QString hostPart;
+        QString portPart;
+        if (s.startsWith(QLatin1Char('['))) {
+            const int closeBracket = s.indexOf(QLatin1Char(']'));
+            if (closeBracket <= 1 || closeBracket + 2 >= s.size() || s[closeBracket + 1] != QLatin1Char(':')) {
+                continue;
+            }
+            hostPart = s.mid(1, closeBracket - 1);
+            portPart = s.mid(closeBracket + 2);
+        } else {
+            const int colon = s.lastIndexOf(QLatin1Char(':'));
+            if (colon <= 0) continue;
+            // Reject unbracketed IPv6 strings without port delimiters
+            if (s.indexOf(QLatin1Char(':')) != colon) continue;
+            hostPart = s.left(colon);
+            portPart = s.mid(colon + 1);
+        }
+
         bool ok = false;
-        const int port = s.mid(colon + 1).toInt(&ok);
+        const int port = portPart.toInt(&ok);
         if (!ok || port <= 0 || port > 65535) continue;
-        QHostAddress addr(s.left(colon));
+
+        QHostAddress addr(hostPart);
         if (addr.isNull()) continue;
-        addr = normalizeIpv4(addr);
+        addr = normalizeAddress(addr);
 
         bool dup = false;
         for (const auto& e : out) {
@@ -83,6 +143,11 @@ QVector<UdpEndpoint> ReliableUdpChannel::parseEndpoints(const QStringList& addrS
             out.push_back({addr, static_cast<uint16_t>(port)});
         }
     }
+
+    // Prioritize Global IPv6 candidates first while keeping relative order within each address family
+    std::stable_sort(out.begin(), out.end(), [](const UdpEndpoint& a, const UdpEndpoint& b) {
+        return endpointPriorityBucket(a.address) < endpointPriorityBucket(b.address);
+    });
     return out;
 }
 
@@ -187,8 +252,14 @@ void ReliableUdpChannel::flushSendWindow() {
     if (!m_established || m_closed) return;
     const int64_t now = QDateTime::currentMSecsSinceEpoch();
     const uint32_t sack = computeSackMask();
+    const uint32_t effectiveCwnd = std::clamp<uint32_t>(
+        static_cast<uint32_t>(m_cwnd),
+        static_cast<uint32_t>(kMinCwnd),
+        static_cast<uint32_t>(kMaxCwnd));
 
-    while (!m_sendPending.empty() && (m_nextSendSeq - m_sendUnackedBase) < kWindowSize) {
+    while (!m_sendPending.empty() &&
+           m_inFlight.size() < effectiveCwnd &&
+           (m_nextSendSeq - m_sendUnackedBase) < 256u) {
         QByteArray chunk = std::move(m_sendPending.front());
         m_sendPending.pop_front();
 
@@ -199,6 +270,7 @@ void ReliableUdpChannel::flushSendWindow() {
         InFlightPacket inflight;
         inflight.seq = seq;
         inflight.rawDatagram = std::move(dgram);
+        inflight.firstSentMs = now;
         inflight.lastSentMs = now;
         inflight.retries = 0;
         m_inFlight.emplace(seq, std::move(inflight));
@@ -221,21 +293,90 @@ void ReliableUdpChannel::sendAck() {
     sendRawTo(pkt, m_peerAddr, m_peerPort);
 }
 
+void ReliableUdpChannel::updateRttSample(int64_t sampleMs) {
+    const double rtt = std::clamp<double>(static_cast<double>(sampleMs), 1.0, 2000.0);
+    if (!m_hasRttSample) {
+        m_srttMs = rtt;
+        m_rttvarMs = rtt * 0.5;
+        m_hasRttSample = true;
+    } else {
+        m_rttvarMs = 0.75 * m_rttvarMs + 0.25 * std::abs(m_srttMs - rtt);
+        m_srttMs = 0.875 * m_srttMs + 0.125 * rtt;
+    }
+    m_rtoMs = std::clamp(m_srttMs + std::max(15.0, 4.0 * m_rttvarMs), kMinRtoMs, kMaxRtoMs);
+    m_estimatedRttMs.store(static_cast<int>(std::lround(m_srttMs)));
+}
+
+void ReliableUdpChannel::onCongestionEvent(int64_t nowMs) {
+    const int64_t minEpochMs = std::max<int64_t>(50, static_cast<int64_t>(m_srttMs));
+    if (nowMs - m_lastCongestionEpochMs < minEpochMs) {
+        return;
+    }
+    m_lastCongestionEpochMs = nowMs;
+    m_ssthresh = std::max(kMinCwnd, m_cwnd * 0.5);
+    m_cwnd = std::max(kMinCwnd, m_cwnd * 0.7);
+    m_cwndAtomic.store(static_cast<uint32_t>(m_cwnd));
+}
+
 void ReliableUdpChannel::handleAckInfo(uint32_t cumAck, uint32_t sackMask) {
+    const int64_t now = QDateTime::currentMSecsSinceEpoch();
+    int newlyAcked = 0;
+
     if (cumAck > m_sendUnackedBase) {
         m_sendUnackedBase = cumAck;
         auto it = m_inFlight.begin();
         while (it != m_inFlight.end() && it->first < cumAck) {
+            if (it->second.retries == 0 && it->second.firstSentMs > 0) {
+                updateRttSample(now - it->second.firstSentMs);
+            }
             it = m_inFlight.erase(it);
+            ++newlyAcked;
         }
     }
+
     if (sackMask != 0) {
         for (uint32_t bit = 0; bit < 32; ++bit) {
             if (sackMask & (1u << bit)) {
-                m_inFlight.erase(cumAck + 1 + bit);
+                auto it = m_inFlight.find(cumAck + 1 + bit);
+                if (it != m_inFlight.end()) {
+                    if (it->second.retries == 0 && it->second.firstSentMs > 0) {
+                        updateRttSample(now - it->second.firstSentMs);
+                    }
+                    m_inFlight.erase(it);
+                    ++newlyAcked;
+                }
+            }
+        }
+
+        // Fast retransmit: if >= 2 packets beyond cumAck have been selectively ACKed,
+        // the gap packet at cumAck is very likely lost — retransmit immediately without waiting for RTO!
+        if (countBits32(sackMask) >= 2) {
+            auto holeIt = m_inFlight.find(cumAck);
+            if (holeIt != m_inFlight.end()) {
+                const int64_t minGapMs = std::max<int64_t>(15, static_cast<int64_t>(m_srttMs * 0.5));
+                if (now - holeIt->second.lastSentMs >= minGapMs) {
+                    sendRawTo(holeIt->second.rawDatagram, m_peerAddr, m_peerPort);
+                    holeIt->second.lastSentMs = now;
+                    ++holeIt->second.retries;
+                    onCongestionEvent(now);
+                }
             }
         }
     }
+
+    // AIMD cwnd growth (Slow Start -> Congestion Avoidance)
+    if (newlyAcked > 0) {
+        for (int i = 0; i < newlyAcked; ++i) {
+            if (m_cwnd < m_ssthresh) {
+                m_cwnd += 1.0;
+            } else {
+                m_cwnd += 1.0 / std::max(1.0, m_cwnd);
+            }
+        }
+        m_cwnd = std::clamp(m_cwnd, kMinCwnd, kMaxCwnd);
+        m_cwndAtomic.store(static_cast<uint32_t>(m_cwnd));
+    }
+
     flushSendWindow();
     updatePendingAtomic();
 }
@@ -244,15 +385,22 @@ void ReliableUdpChannel::onArqTick() {
     if (!m_established || m_closed) return;
     const int64_t now = QDateTime::currentMSecsSinceEpoch();
     int resent = 0;
+    bool hadTimeoutLoss = false;
 
     for (auto& [seq, pkt] : m_inFlight) {
-        const int64_t rto = std::min<int64_t>(40 + pkt.retries * 35, 300);
+        const double backoff = std::pow(1.5, std::min(pkt.retries, 4));
+        const int64_t rto = std::min<int64_t>(static_cast<int64_t>(m_rtoMs * backoff), 1200);
         if (now - pkt.lastSentMs >= rto) {
             sendRawTo(pkt.rawDatagram, m_peerAddr, m_peerPort);
             pkt.lastSentMs = now;
             ++pkt.retries;
+            hadTimeoutLoss = true;
             if (++resent >= 16) break;
         }
+    }
+
+    if (hadTimeoutLoss) {
+        onCongestionEvent(now);
     }
 
     flushSendWindow();
@@ -299,7 +447,7 @@ void ReliableUdpChannel::onReadyRead() {
         if (kHeaderSize + payloadLen > dgram.size()) continue;
 
         const QByteArray payload = dgram.mid(kHeaderSize, payloadLen);
-        const QHostAddress normSender = normalizeIpv4(sender);
+        const QHostAddress normSender = normalizeAddress(sender);
 
         if (!m_established) {
             if (pktType == PktPunch && payload == m_tokenBytes) {
@@ -313,7 +461,6 @@ void ReliableUdpChannel::onReadyRead() {
                 m_peerAddr = normSender;
                 m_peerPort = senderPort;
                 m_gotPeerAck = true;
-                // Reply with a PUNCH_ACK as well so peer also sees bidirectional confirmation
                 const QByteArray ackPkt = buildPacket(PktPunchAck, 0, 0, 0, m_tokenBytes);
                 sendRawTo(ackPkt, m_peerAddr, m_peerPort);
             }
@@ -325,9 +472,8 @@ void ReliableUdpChannel::onReadyRead() {
                 m_punchTimeoutTimer->stop();
                 m_arqTimer->start();
                 m_keepAliveTimer->start();
-                NYAN_LOG_INFO("P2P", QStringLiteral("UDP hole punch SUCCEEDED! Direct peer %1:%2")
-                                         .arg(m_peerAddr.toString())
-                                         .arg(m_peerPort));
+                NYAN_LOG_INFO("P2P", QStringLiteral("UDP hole punch SUCCEEDED! Direct peer %1")
+                                         .arg(formatEndpoint(m_peerAddr.toString(), m_peerPort)));
                 emit punchSucceeded(m_peerAddr.toString(), m_peerPort);
             }
             continue;
@@ -341,7 +487,6 @@ void ReliableUdpChannel::onReadyRead() {
 
         switch (pktType) {
             case PktPunch: {
-                // Peer may still be finishing its punch handshake; re-confirm
                 if (payload == m_tokenBytes) {
                     sendRawTo(buildPacket(PktPunchAck, 0, 0, 0, m_tokenBytes), m_peerAddr, m_peerPort);
                 }
@@ -370,7 +515,6 @@ void ReliableUdpChannel::onReadyRead() {
                     m_recvReorder.try_emplace(seq, payload);
                     sendAck();
                 } else {
-                    // Duplicate old packet -> re-send ACK so peer stops retransmitting
                     sendAck();
                 }
                 break;

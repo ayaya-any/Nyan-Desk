@@ -1,317 +1,444 @@
 #include "core/Protocol.h"
-
-#include <QDataStream>
-#include <QIODevice>
+#include "core/WireCodec.h"
 
 namespace nyandesk {
 
 namespace {
 
-void initStream(QDataStream& ds) {
-    ds.setVersion(QDataStream::Qt_6_0);
-    ds.setByteOrder(QDataStream::BigEndian);
+void writeMonitor(WireWriter& w, const MonitorInfo& m) {
+    w.writeI32(m.index)
+        .writeString(m.name)
+        .writeI32(m.x)
+        .writeI32(m.y)
+        .writeI32(m.width)
+        .writeI32(m.height)
+        .writeBool(m.isPrimary)
+        .writeF32(m.dpiScale);
 }
 
-void writeMonitor(QDataStream& ds, const MonitorInfo& m) {
-    ds << m.index << m.name << m.x << m.y << m.width << m.height << m.isPrimary << m.dpiScale;
-}
-
-void readMonitor(QDataStream& ds, MonitorInfo& m) {
-    ds >> m.index >> m.name >> m.x >> m.y >> m.width >> m.height >> m.isPrimary >> m.dpiScale;
+MonitorInfo readMonitor(WireReader& r) {
+    MonitorInfo m;
+    m.index = r.readI32();
+    m.name = r.readString();
+    m.x = r.readI32();
+    m.y = r.readI32();
+    m.width = r.readI32();
+    m.height = r.readI32();
+    m.isPrimary = r.readBool();
+    m.dpiScale = r.readF32();
+    return m;
 }
 
 } // namespace
 
 QByteArray serializeServerHello(const ServerHelloMsg& msg) {
-    QByteArray buf;
-    QDataStream ds(&buf, QIODevice::WriteOnly); initStream(ds);
-    ds << msg.protocolVersion << msg.hostName << msg.deviceId
-       << msg.serverEcdhPubKey << msg.serverNonce
-       << msg.unattendedSalt << msg.hasUnattendedPassword;
-    return buf;
+    WireWriter w(320);
+    w.writeU32(msg.protocolVersion)
+        .writeString(msg.hostName)
+        .writeString(msg.deviceId)
+        .writeBytes(msg.serverEcdhPubKey)
+        .writeBytes(msg.serverNonce)
+        .writeBytes(msg.unattendedSalt)
+        .writeBool(msg.hasUnattendedPassword)
+        .writeBytes(msg.identityPubKey)
+        .writeBytes(msg.identitySignature);
+    return w.finish();
 }
 
 bool deserializeServerHello(const QByteArray& data, ServerHelloMsg& out) {
-    QDataStream ds(data); initStream(ds);
-    ds >> out.protocolVersion >> out.hostName >> out.deviceId
-       >> out.serverEcdhPubKey >> out.serverNonce
-       >> out.unattendedSalt >> out.hasUnattendedPassword;
-    return ds.status() == QDataStream::Ok;
+    WireReader r(data);
+    out.protocolVersion = r.readU32();
+    out.hostName = r.readString();
+    out.deviceId = r.readString();
+    out.serverEcdhPubKey = r.readBytes(128);
+    out.serverNonce = r.readBytes(128);
+    out.unattendedSalt = r.readBytes(128);
+    out.hasUnattendedPassword = r.readBool();
+    out.identityPubKey = r.readBytes(128);
+    out.identitySignature = r.readBytes(128);
+    return r.ok();
 }
 
 QByteArray serializeClientHello(const ClientHelloMsg& msg) {
-    QByteArray buf;
-    QDataStream ds(&buf, QIODevice::WriteOnly); initStream(ds);
-    ds << msg.protocolVersion << msg.clientName << msg.deviceId
-       << msg.clientEcdhPubKey << msg.clientNonce
-       << msg.tempPasswordProof << msg.unattendedProof;
-    return buf;
+    WireWriter w(256);
+    w.writeU32(msg.protocolVersion)
+        .writeString(msg.clientName)
+        .writeString(msg.deviceId)
+        .writeBytes(msg.clientEcdhPubKey)
+        .writeBytes(msg.clientNonce)
+        .writeBytes(msg.tempPasswordProof)
+        .writeBytes(msg.unattendedProof);
+    return w.finish();
 }
 
 bool deserializeClientHello(const QByteArray& data, ClientHelloMsg& out) {
-    QDataStream ds(data); initStream(ds);
-    ds >> out.protocolVersion >> out.clientName >> out.deviceId
-       >> out.clientEcdhPubKey >> out.clientNonce
-       >> out.tempPasswordProof >> out.unattendedProof;
-    return ds.status() == QDataStream::Ok;
+    WireReader r(data);
+    out.protocolVersion = r.readU32();
+    out.clientName = r.readString();
+    out.deviceId = r.readString();
+    out.clientEcdhPubKey = r.readBytes(128);
+    out.clientNonce = r.readBytes(128);
+    out.tempPasswordProof = r.readBytes(128);
+    out.unattendedProof = r.readBytes(128);
+    return r.ok();
 }
 
 QByteArray serializeAuthResult(const AuthResultMsg& msg) {
-    QByteArray buf;
-    QDataStream ds(&buf, QIODevice::WriteOnly); initStream(ds);
-    ds << msg.accepted << msg.errorMessage
-       << msg.permissions.allowInput
-       << msg.permissions.allowClipboard
-       << msg.permissions.allowFileTransfer
-       << msg.permissions.allowAudio
-       << msg.activeMonitor
-       << static_cast<uint32_t>(msg.monitors.size());
+    WireWriter w(128 + msg.monitors.size() * 64);
+    w.writeBool(msg.accepted)
+        .writeString(msg.errorMessage)
+        .writeBool(msg.permissions.allowInput)
+        .writeBool(msg.permissions.allowClipboard)
+        .writeBool(msg.permissions.allowFileTransfer)
+        .writeBool(msg.permissions.allowAudio)
+        .writeI32(msg.activeMonitor)
+        .writeU32(static_cast<uint32_t>(msg.monitors.size()));
     for (const auto& m : msg.monitors) {
-        writeMonitor(ds, m);
+        writeMonitor(w, m);
     }
-    return buf;
+    return w.finish();
 }
 
 bool deserializeAuthResult(const QByteArray& data, AuthResultMsg& out) {
-    QDataStream ds(data); initStream(ds);
-    uint32_t count = 0;
-    ds >> out.accepted >> out.errorMessage
-       >> out.permissions.allowInput
-       >> out.permissions.allowClipboard
-       >> out.permissions.allowFileTransfer
-       >> out.permissions.allowAudio
-       >> out.activeMonitor
-       >> count;
-    if (ds.status() != QDataStream::Ok || count > 32) {
+    WireReader r(data);
+    out.accepted = r.readBool();
+    out.errorMessage = r.readString();
+    out.permissions.allowInput = r.readBool();
+    out.permissions.allowClipboard = r.readBool();
+    out.permissions.allowFileTransfer = r.readBool();
+    out.permissions.allowAudio = r.readBool();
+    out.activeMonitor = r.readI32();
+    const uint32_t count = r.readU32();
+    if (!r.ok() || count > 32) {
         return false;
     }
     out.monitors.clear();
     out.monitors.reserve(static_cast<qsizetype>(count));
     for (uint32_t i = 0; i < count; ++i) {
-        MonitorInfo m;
-        readMonitor(ds, m);
-        out.monitors.push_back(m);
+        out.monitors.push_back(readMonitor(r));
     }
-    return ds.status() == QDataStream::Ok;
+    return r.ok();
 }
 
 QByteArray serializeSessionConfig(const SessionConfigMsg& msg) {
-    QByteArray buf;
-    QDataStream ds(&buf, QIODevice::WriteOnly); initStream(ds);
-    ds << static_cast<uint8_t>(msg.preferredCodec)
-       << static_cast<uint8_t>(msg.quality)
-       << msg.targetFps
-       << msg.audioEnabled
-       << msg.clipboardEnabled;
-    return buf;
+    WireWriter w(16);
+    w.writeU8(static_cast<uint8_t>(msg.preferredCodec))
+        .writeU8(static_cast<uint8_t>(msg.quality))
+        .writeU8(msg.targetFps)
+        .writeBool(msg.audioEnabled)
+        .writeBool(msg.clipboardEnabled)
+        .writeU8(static_cast<uint8_t>(msg.preferredAudioCodec));
+    return w.finish();
 }
 
 bool deserializeSessionConfig(const QByteArray& data, SessionConfigMsg& out) {
-    QDataStream ds(data); initStream(ds);
-    uint8_t codec = 0;
-    uint8_t quality = 0;
-    ds >> codec >> quality >> out.targetFps >> out.audioEnabled >> out.clipboardEnabled;
-    if (ds.status() != QDataStream::Ok) {
-        return false;
+    WireReader r(data);
+    out.preferredCodec = static_cast<VideoCodecType>(r.readU8());
+    out.quality = static_cast<QualityPreset>(r.readU8());
+    out.targetFps = r.readU8();
+    out.audioEnabled = r.readBool();
+    out.clipboardEnabled = r.readBool();
+    if (r.remaining() >= 1) {
+        out.preferredAudioCodec = static_cast<AudioCodecType>(r.readU8());
+    } else {
+        out.preferredAudioCodec = AudioCodecType::ImaAdpcm;
     }
-    out.preferredCodec = static_cast<VideoCodecType>(codec);
-    out.quality = static_cast<QualityPreset>(quality);
-    return true;
+    return r.ok();
 }
 
 QByteArray serializeMonitorList(const QVector<MonitorInfo>& monitors, int32_t activeIndex) {
-    QByteArray buf;
-    QDataStream ds(&buf, QIODevice::WriteOnly); initStream(ds);
-    ds << activeIndex << static_cast<uint32_t>(monitors.size());
+    WireWriter w(32 + monitors.size() * 64);
+    w.writeI32(activeIndex).writeU32(static_cast<uint32_t>(monitors.size()));
     for (const auto& m : monitors) {
-        writeMonitor(ds, m);
+        writeMonitor(w, m);
     }
-    return buf;
+    return w.finish();
 }
 
 bool deserializeMonitorList(const QByteArray& data, QVector<MonitorInfo>& outMonitors, int32_t& outActiveIndex) {
-    QDataStream ds(data); initStream(ds);
-    uint32_t count = 0;
-    ds >> outActiveIndex >> count;
-    if (ds.status() != QDataStream::Ok || count > 32) {
+    WireReader r(data);
+    outActiveIndex = r.readI32();
+    const uint32_t count = r.readU32();
+    if (!r.ok() || count > 32) {
         return false;
     }
     outMonitors.clear();
     outMonitors.reserve(static_cast<qsizetype>(count));
     for (uint32_t i = 0; i < count; ++i) {
-        MonitorInfo m;
-        readMonitor(ds, m);
-        outMonitors.push_back(m);
+        outMonitors.push_back(readMonitor(r));
     }
-    return ds.status() == QDataStream::Ok;
+    return r.ok();
 }
 
 QByteArray serializeVideoFrame(const VideoFrameMsg& msg) {
-    QByteArray buf;
-    buf.reserve(32 + msg.payload.size());
-    QDataStream ds(&buf, QIODevice::WriteOnly); initStream(ds);
-    ds << msg.frameId << msg.timestampMs
-       << static_cast<uint8_t>(msg.codec)
-       << msg.width << msg.height
-       << msg.monitorIndex << msg.isKeyFrame
-       << msg.payload;
-    return buf;
+    WireWriter w(32 + msg.payload.size());
+    w.writeU64(msg.frameId)
+        .writeI64(msg.timestampMs)
+        .writeU8(static_cast<uint8_t>(msg.codec))
+        .writeU16(msg.width)
+        .writeU16(msg.height)
+        .writeI32(msg.monitorIndex)
+        .writeBool(msg.isKeyFrame)
+        .writeBytes(msg.payload);
+    return w.finish();
 }
 
 bool deserializeVideoFrame(const QByteArray& data, VideoFrameMsg& out) {
-    QDataStream ds(data); initStream(ds);
-    uint8_t codec = 0;
-    ds >> out.frameId >> out.timestampMs
-       >> codec
-       >> out.width >> out.height
-       >> out.monitorIndex >> out.isKeyFrame
-       >> out.payload;
-    if (ds.status() != QDataStream::Ok) {
-        return false;
-    }
-    out.codec = static_cast<VideoCodecType>(codec);
-    return true;
+    WireReader r(data);
+    out.frameId = r.readU64();
+    out.timestampMs = r.readI64();
+    out.codec = static_cast<VideoCodecType>(r.readU8());
+    out.width = r.readU16();
+    out.height = r.readU16();
+    out.monitorIndex = r.readI32();
+    out.isKeyFrame = r.readBool();
+    out.payload = r.readBytes();
+    return r.ok();
 }
 
 QByteArray serializeAudioFrame(const AudioFrameMsg& msg) {
-    QByteArray buf;
-    buf.reserve(24 + msg.payload.size());
-    QDataStream ds(&buf, QIODevice::WriteOnly); initStream(ds);
-    ds << msg.seq << msg.sampleRate << msg.channels << msg.codec << msg.payload;
-    return buf;
+    WireWriter w(24 + msg.payload.size());
+    w.writeU64(msg.seq)
+        .writeU32(msg.sampleRate)
+        .writeU8(msg.channels)
+        .writeU8(msg.codec)
+        .writeBytes(msg.payload);
+    return w.finish();
 }
 
 bool deserializeAudioFrame(const QByteArray& data, AudioFrameMsg& out) {
-    QDataStream ds(data); initStream(ds);
-    ds >> out.seq >> out.sampleRate >> out.channels >> out.codec >> out.payload;
-    return ds.status() == QDataStream::Ok;
+    WireReader r(data);
+    out.seq = r.readU64();
+    out.sampleRate = r.readU32();
+    out.channels = r.readU8();
+    out.codec = r.readU8();
+    out.payload = r.readBytes(2 * 1024 * 1024);
+    return r.ok();
 }
 
 QByteArray serializeMouseEvent(const MouseEventMsg& msg) {
-    QByteArray buf;
-    QDataStream ds(&buf, QIODevice::WriteOnly); initStream(ds);
-    ds << static_cast<uint8_t>(msg.action) << msg.normX << msg.normY << msg.wheelDelta;
-    return buf;
+    WireWriter w(24);
+    w.writeU8(static_cast<uint8_t>(msg.action))
+        .writeF64(msg.normX)
+        .writeF64(msg.normY)
+        .writeI32(msg.wheelDelta);
+    return w.finish();
 }
 
 bool deserializeMouseEvent(const QByteArray& data, MouseEventMsg& out) {
-    QDataStream ds(data); initStream(ds);
-    uint8_t action = 0;
-    ds >> action >> out.normX >> out.normY >> out.wheelDelta;
-    if (ds.status() != QDataStream::Ok) {
-        return false;
-    }
-    out.action = static_cast<MouseAction>(action);
-    return true;
+    WireReader r(data);
+    out.action = static_cast<MouseAction>(r.readU8());
+    out.normX = r.readF64();
+    out.normY = r.readF64();
+    out.wheelDelta = r.readI32();
+    return r.ok();
 }
 
 QByteArray serializeKeyEvent(const KeyEventMsg& msg) {
-    QByteArray buf;
-    QDataStream ds(&buf, QIODevice::WriteOnly); initStream(ds);
-    ds << msg.virtualKey << msg.scanCode << msg.isDown << msg.isExtended;
-    return buf;
+    WireWriter w(12);
+    w.writeU32(msg.virtualKey)
+        .writeU16(msg.scanCode)
+        .writeBool(msg.isDown)
+        .writeBool(msg.isExtended);
+    return w.finish();
 }
 
 bool deserializeKeyEvent(const QByteArray& data, KeyEventMsg& out) {
-    QDataStream ds(data); initStream(ds);
-    ds >> out.virtualKey >> out.scanCode >> out.isDown >> out.isExtended;
-    return ds.status() == QDataStream::Ok;
+    WireReader r(data);
+    out.virtualKey = r.readU32();
+    out.scanCode = r.readU16();
+    out.isDown = r.readBool();
+    out.isExtended = r.readBool();
+    return r.ok();
+}
+
+QByteArray serializePingPayload(int64_t timestampMs, uint32_t lastRttMs) {
+    WireWriter w(12);
+    w.writeI64(timestampMs).writeU32(lastRttMs);
+    return w.finish();
+}
+
+bool deserializePingPayload(const QByteArray& data, int64_t& outTimestampMs, uint32_t& outLastRttMs) {
+    WireReader r(data);
+    outTimestampMs = r.readI64();
+    outLastRttMs = r.remaining() >= 4 ? r.readU32() : 0;
+    return r.ok();
+}
+
+QByteArray serializeSwitchMonitor(int32_t monitorIndex) {
+    return WireWriter(4).writeI32(monitorIndex).finish();
+}
+
+bool deserializeSwitchMonitor(const QByteArray& data, int32_t& outMonitorIndex) {
+    WireReader r(data);
+    outMonitorIndex = r.readI32();
+    return r.ok();
+}
+
+QByteArray serializeFileListRequest(uint32_t requestId, const QString& remotePath) {
+    return WireWriter(64).writeU32(requestId).writeString(remotePath).finish();
+}
+
+bool deserializeFileListRequest(const QByteArray& data, uint32_t& outRequestId, QString& outRemotePath) {
+    WireReader r(data);
+    outRequestId = r.readU32();
+    outRemotePath = r.readString();
+    return r.ok();
 }
 
 QByteArray serializeFileListResponse(const FileListResponseMsg& msg) {
-    QByteArray buf;
-    QDataStream ds(&buf, QIODevice::WriteOnly); initStream(ds);
-    ds << msg.requestId << msg.currentPath << msg.parentPath
-       << msg.ok << msg.error
-       << static_cast<uint32_t>(msg.entries.size());
+    WireWriter w(128 + msg.entries.size() * 64);
+    w.writeU32(msg.requestId)
+        .writeString(msg.currentPath)
+        .writeString(msg.parentPath)
+        .writeBool(msg.ok)
+        .writeString(msg.error)
+        .writeU32(static_cast<uint32_t>(msg.entries.size()));
     for (const auto& e : msg.entries) {
-        ds << e.name << e.fullPath << e.isDir << e.size << e.modifiedSecs;
+        w.writeString(e.name)
+            .writeString(e.fullPath)
+            .writeBool(e.isDir)
+            .writeI64(e.size)
+            .writeI64(e.modifiedSecs);
     }
-    return buf;
+    return w.finish();
 }
 
 bool deserializeFileListResponse(const QByteArray& data, FileListResponseMsg& out) {
-    QDataStream ds(data); initStream(ds);
-    uint32_t count = 0;
-    ds >> out.requestId >> out.currentPath >> out.parentPath
-       >> out.ok >> out.error >> count;
-    if (ds.status() != QDataStream::Ok || count > 200000) {
+    WireReader r(data);
+    out.requestId = r.readU32();
+    out.currentPath = r.readString();
+    out.parentPath = r.readString();
+    out.ok = r.readBool();
+    out.error = r.readString();
+    const uint32_t count = r.readU32();
+    if (!r.ok() || count > 200000) {
         return false;
     }
     out.entries.clear();
     out.entries.reserve(static_cast<qsizetype>(count));
     for (uint32_t i = 0; i < count; ++i) {
         RemoteFileEntry e;
-        ds >> e.name >> e.fullPath >> e.isDir >> e.size >> e.modifiedSecs;
+        e.name = r.readString();
+        e.fullPath = r.readString();
+        e.isDir = r.readBool();
+        e.size = r.readI64();
+        e.modifiedSecs = r.readI64();
         out.entries.push_back(std::move(e));
     }
-    return ds.status() == QDataStream::Ok;
+    return r.ok();
+}
+
+QByteArray serializeFileMkdirRequest(uint32_t requestId, const QString& parentPath, const QString& folderName) {
+    return WireWriter(64).writeU32(requestId).writeString(parentPath).writeString(folderName).finish();
+}
+
+bool deserializeFileMkdirRequest(const QByteArray& data, uint32_t& outRequestId, QString& outParentPath, QString& outFolderName) {
+    WireReader r(data);
+    outRequestId = r.readU32();
+    outParentPath = r.readString();
+    outFolderName = r.readString();
+    return r.ok();
+}
+
+QByteArray serializeFileMkdirResponse(uint32_t requestId, bool ok, const QString& error) {
+    return WireWriter(64).writeU32(requestId).writeBool(ok).writeString(error).finish();
+}
+
+bool deserializeFileMkdirResponse(const QByteArray& data, uint32_t& outRequestId, bool& outOk, QString& outError) {
+    WireReader r(data);
+    outRequestId = r.readU32();
+    outOk = r.readBool();
+    outError = r.readString();
+    return r.ok();
 }
 
 QByteArray serializeFileTransferOffer(const FileTransferOfferMsg& msg) {
-    QByteArray buf;
-    QDataStream ds(&buf, QIODevice::WriteOnly); initStream(ds);
-    ds << msg.transferId << msg.isDownloadRequest << msg.remotePath << msg.fileName << msg.fileSize;
-    return buf;
+    return WireWriter(128)
+        .writeU32(msg.transferId)
+        .writeBool(msg.isDownloadRequest)
+        .writeString(msg.remotePath)
+        .writeString(msg.fileName)
+        .writeI64(msg.fileSize)
+        .finish();
 }
 
 bool deserializeFileTransferOffer(const QByteArray& data, FileTransferOfferMsg& out) {
-    QDataStream ds(data); initStream(ds);
-    ds >> out.transferId >> out.isDownloadRequest >> out.remotePath >> out.fileName >> out.fileSize;
-    return ds.status() == QDataStream::Ok;
+    WireReader r(data);
+    out.transferId = r.readU32();
+    out.isDownloadRequest = r.readBool();
+    out.remotePath = r.readString();
+    out.fileName = r.readString();
+    out.fileSize = r.readI64();
+    return r.ok();
 }
 
 QByteArray serializeFileTransferAccept(const FileTransferAcceptMsg& msg) {
-    QByteArray buf;
-    QDataStream ds(&buf, QIODevice::WriteOnly); initStream(ds);
-    ds << msg.transferId << msg.accepted << msg.resolvedPath << msg.fileSize << msg.error;
-    return buf;
+    return WireWriter(128)
+        .writeU32(msg.transferId)
+        .writeBool(msg.accepted)
+        .writeString(msg.resolvedPath)
+        .writeI64(msg.fileSize)
+        .writeString(msg.error)
+        .finish();
 }
 
 bool deserializeFileTransferAccept(const QByteArray& data, FileTransferAcceptMsg& out) {
-    QDataStream ds(data); initStream(ds);
-    ds >> out.transferId >> out.accepted >> out.resolvedPath >> out.fileSize >> out.error;
-    return ds.status() == QDataStream::Ok;
+    WireReader r(data);
+    out.transferId = r.readU32();
+    out.accepted = r.readBool();
+    out.resolvedPath = r.readString();
+    out.fileSize = r.readI64();
+    out.error = r.readString();
+    return r.ok();
 }
 
 QByteArray serializeFileTransferChunk(const FileTransferChunkMsg& msg) {
-    QByteArray buf;
-    buf.reserve(24 + msg.data.size());
-    QDataStream ds(&buf, QIODevice::WriteOnly); initStream(ds);
-    ds << msg.transferId << msg.offset << msg.data;
-    return buf;
+    return WireWriter(24 + msg.data.size())
+        .writeU32(msg.transferId)
+        .writeI64(msg.offset)
+        .writeBytes(msg.data)
+        .finish();
 }
 
 bool deserializeFileTransferChunk(const QByteArray& data, FileTransferChunkMsg& out) {
-    QDataStream ds(data); initStream(ds);
-    ds >> out.transferId >> out.offset >> out.data;
-    return ds.status() == QDataStream::Ok;
+    WireReader r(data);
+    out.transferId = r.readU32();
+    out.offset = r.readI64();
+    out.data = r.readBytes();
+    return r.ok();
 }
 
 QByteArray serializeFileTransferComplete(const FileTransferCompleteMsg& msg) {
-    QByteArray buf;
-    QDataStream ds(&buf, QIODevice::WriteOnly); initStream(ds);
-    ds << msg.transferId << msg.ok << msg.sha256 << msg.error;
-    return buf;
+    return WireWriter(128)
+        .writeU32(msg.transferId)
+        .writeBool(msg.ok)
+        .writeBytes(msg.sha256)
+        .writeString(msg.error)
+        .finish();
 }
 
 bool deserializeFileTransferComplete(const QByteArray& data, FileTransferCompleteMsg& out) {
-    QDataStream ds(data); initStream(ds);
-    ds >> out.transferId >> out.ok >> out.sha256 >> out.error;
-    return ds.status() == QDataStream::Ok;
+    WireReader r(data);
+    out.transferId = r.readU32();
+    out.ok = r.readBool();
+    out.sha256 = r.readBytes(128);
+    out.error = r.readString();
+    return r.ok();
 }
 
 QByteArray serializeFileTransferCancel(const FileTransferCancelMsg& msg) {
-    QByteArray buf;
-    QDataStream ds(&buf, QIODevice::WriteOnly); initStream(ds);
-    ds << msg.transferId << msg.reason;
-    return buf;
+    return WireWriter(64)
+        .writeU32(msg.transferId)
+        .writeString(msg.reason)
+        .finish();
 }
 
 bool deserializeFileTransferCancel(const QByteArray& data, FileTransferCancelMsg& out) {
-    QDataStream ds(data); initStream(ds);
-    ds >> out.transferId >> out.reason;
-    return ds.status() == QDataStream::Ok;
+    WireReader r(data);
+    out.transferId = r.readU32();
+    out.reason = r.readString();
+    return r.ok();
 }
 
 } // namespace nyandesk

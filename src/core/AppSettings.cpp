@@ -20,6 +20,7 @@ AppSettings& AppSettings::instance() {
 AppSettings::AppSettings() {
     m_deviceId = generateDeviceId();
     m_tempPassword = generateRandomPassword(6);
+    m_identityKey.generate();
 }
 
 QString AppSettings::configFilePath() const {
@@ -104,6 +105,8 @@ void AppSettings::load() {
     m_defaultQuality = static_cast<QualityPreset>(root.value(QStringLiteral("defaultQuality")).toInt(1));
     m_targetFps = static_cast<uint8_t>(std::clamp(root.value(QStringLiteral("targetFps")).toInt(30), 10, 60));
     m_audioEnabled = root.value(QStringLiteral("audioEnabled")).toBool(true);
+    m_preferredAudioCodec = static_cast<AudioCodecType>(
+        root.value(QStringLiteral("preferredAudioCodec")).toInt(static_cast<int>(AudioCodecType::Opus)));
     m_clipboardSyncEnabled = root.value(QStringLiteral("clipboardSyncEnabled")).toBool(true);
     m_lanDiscoveryEnabled = root.value(QStringLiteral("lanDiscoveryEnabled")).toBool(true);
 
@@ -113,7 +116,20 @@ void AppSettings::load() {
     m_serviceStunSecondaryPort = static_cast<uint16_t>(root.value(QStringLiteral("serviceStunSecondaryPort")).toInt(19529));
     m_serviceRelayPort = static_cast<uint16_t>(root.value(QStringLiteral("serviceRelayPort")).toInt(19530));
     m_serviceAccessKey = root.value(QStringLiteral("serviceAccessKey")).toString();
+    m_serviceUseTls = root.value(QStringLiteral("serviceUseTls")).toBool(false);
+    m_serviceCertFingerprint = root.value(QStringLiteral("serviceCertFingerprint")).toString();
     m_preferP2pPunch = root.value(QStringLiteral("preferP2pPunch")).toBool(true);
+
+    const QByteArray idBlob = QByteArray::fromHex(root.value(QStringLiteral("identityKeyBlob")).toString().toLatin1());
+    if (idBlob.isEmpty() || !m_identityKey.importPrivateBlob(idBlob)) {
+        m_identityKey.generate();
+    }
+
+    m_trustedHosts.clear();
+    const QJsonObject trustObj = root.value(QStringLiteral("trustedHosts")).toObject();
+    for (auto it = trustObj.begin(); it != trustObj.end(); ++it) {
+        m_trustedHosts.insert(it.key(), it.value().toString());
+    }
 
     m_connections.clear();
     const QJsonArray arr = root.value(QStringLiteral("connections")).toArray();
@@ -156,6 +172,7 @@ void AppSettings::save() {
     root[QStringLiteral("defaultQuality")] = static_cast<int>(m_defaultQuality);
     root[QStringLiteral("targetFps")] = static_cast<int>(m_targetFps);
     root[QStringLiteral("audioEnabled")] = m_audioEnabled;
+    root[QStringLiteral("preferredAudioCodec")] = static_cast<int>(m_preferredAudioCodec);
     root[QStringLiteral("clipboardSyncEnabled")] = m_clipboardSyncEnabled;
     root[QStringLiteral("lanDiscoveryEnabled")] = m_lanDiscoveryEnabled;
 
@@ -165,7 +182,17 @@ void AppSettings::save() {
     root[QStringLiteral("serviceStunSecondaryPort")] = static_cast<int>(m_serviceStunSecondaryPort);
     root[QStringLiteral("serviceRelayPort")] = static_cast<int>(m_serviceRelayPort);
     root[QStringLiteral("serviceAccessKey")] = m_serviceAccessKey;
+    root[QStringLiteral("serviceUseTls")] = m_serviceUseTls;
+    root[QStringLiteral("serviceCertFingerprint")] = m_serviceCertFingerprint;
     root[QStringLiteral("preferP2pPunch")] = m_preferP2pPunch;
+    if (m_identityKey.isValid()) {
+        root[QStringLiteral("identityKeyBlob")] = QString::fromLatin1(m_identityKey.exportPrivateBlob().toHex());
+    }
+    QJsonObject trustObj;
+    for (auto it = m_trustedHosts.begin(); it != m_trustedHosts.end(); ++it) {
+        trustObj[it.key()] = it.value();
+    }
+    root[QStringLiteral("trustedHosts")] = trustObj;
 
     QJsonArray arr;
     for (const auto& rec : m_connections) {
@@ -349,6 +376,44 @@ void AppSettings::setPreferP2pPunch(bool prefer) {
     m_preferP2pPunch = prefer;
     save();
     emit settingsChanged();
+}
+
+void AppSettings::setPreferredAudioCodec(AudioCodecType codec) {
+    if (m_preferredAudioCodec == codec) return;
+    m_preferredAudioCodec = codec;
+    save();
+    emit settingsChanged();
+}
+
+void AppSettings::setServiceUseTls(bool enabled) {
+    if (m_serviceUseTls == enabled) return;
+    m_serviceUseTls = enabled;
+    save();
+    emit settingsChanged();
+}
+
+void AppSettings::setServiceCertFingerprint(const QString& fp) {
+    const QString norm = fp.trimmed().toUpper();
+    if (m_serviceCertFingerprint == norm) return;
+    m_serviceCertFingerprint = norm;
+    save();
+    emit settingsChanged();
+}
+
+QString AppSettings::trustedHostFingerprint(const QString& remoteDeviceId) const {
+    return m_trustedHosts.value(remoteDeviceId.trimmed());
+}
+
+void AppSettings::trustHostFingerprint(const QString& remoteDeviceId, const QString& fingerprint) {
+    const QString id = remoteDeviceId.trimmed();
+    if (id.isEmpty() || fingerprint.isEmpty()) return;
+    m_trustedHosts.insert(id, fingerprint);
+    save();
+}
+
+void AppSettings::clearTrustedHosts() {
+    m_trustedHosts.clear();
+    save();
 }
 
 void AppSettings::upsertConnection(const QString& host, uint16_t port, const QString& alias, const QString& deviceId) {

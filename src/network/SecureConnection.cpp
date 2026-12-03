@@ -17,6 +17,7 @@ constexpr qsizetype kFrameHeaderSize = 10;    // 4 magic + 2 type + 4 length
 
 SecureConnection::SecureConnection(QTcpSocket* socket, TransportKind kind, QObject* parent)
     : QObject(parent), m_transportKind(kind), m_socket(socket) {
+    initFlushTimer();
     if (m_socket) {
         m_socket->setParent(this);
         m_socket->setSocketOption(QAbstractSocket::LowDelayOption, 1);
@@ -25,7 +26,8 @@ SecureConnection::SecureConnection(QTcpSocket* socket, TransportKind kind, QObje
         connect(m_socket, &QTcpSocket::readyRead, this, &SecureConnection::onTcpReadyRead);
         connect(m_socket, &QTcpSocket::bytesWritten, this, [this](qint64) {
             if (m_socket) {
-                m_pendingBytes.store(m_socket->bytesToWrite());
+                m_transportPending.store(m_socket->bytesToWrite());
+                flushOutgoingQueues();
             }
         });
         connect(m_socket, &QTcpSocket::connected, this, [this]() {
@@ -48,6 +50,7 @@ SecureConnection::SecureConnection(QTcpSocket* socket, TransportKind kind, QObje
 
 SecureConnection::SecureConnection(ReliableUdpChannel* udpChannel, QObject* parent)
     : QObject(parent), m_transportKind(TransportKind::P2pUdp), m_udp(udpChannel) {
+    initFlushTimer();
     if (m_udp) {
         m_udp->setParent(this);
         connect(m_udp, &ReliableUdpChannel::dataReceived, this, &SecureConnection::onUdpDataReceived);
@@ -57,6 +60,12 @@ SecureConnection::SecureConnection(ReliableUdpChannel* udpChannel, QObject* pare
 
 SecureConnection::~SecureConnection() {
     closeConnection();
+}
+
+void SecureConnection::initFlushTimer() {
+    m_flushTimer = new QTimer(this);
+    m_flushTimer->setInterval(10);
+    connect(m_flushTimer, &QTimer::timeout, this, &SecureConnection::flushOutgoingQueues);
 }
 
 QString SecureConnection::transportLabel() const {
@@ -72,6 +81,9 @@ bool SecureConnection::enableEncryption(const QByteArray& sendKey32,
                                         const QByteArray& sendSalt4,
                                         const QByteArray& recvKey32,
                                         const QByteArray& recvSalt4) {
+    // Ensure all prior handshake frames have been flushed in plaintext before switching keys
+    flushOutgoingQueues();
+
     if (!m_sendCipher.init(sendKey32, sendSalt4) || !m_recvCipher.init(recvKey32, recvSalt4)) {
         return false;
     }
@@ -91,11 +103,22 @@ bool SecureConnection::isOpen() const {
     return false;
 }
 
-qint64 SecureConnection::pendingBytesToWrite() const {
+qint64 SecureConnection::transportPendingBytes() const {
     if (m_udp) {
         return m_udp->pendingBytesToWrite();
     }
-    return m_pendingBytes.load();
+    if (m_socket) {
+        return m_socket->bytesToWrite();
+    }
+    return m_transportPending.load();
+}
+
+qint64 SecureConnection::pendingBytesToWrite() const {
+    return transportPendingBytes() + m_queuedBytes.load();
+}
+
+int SecureConnection::estimatedRttMs() const {
+    return m_udp ? m_udp->estimatedRttMs() : -1;
 }
 
 QByteArray SecureConnection::buildAad(uint16_t msgType, uint64_t seq) {
@@ -107,11 +130,7 @@ QByteArray SecureConnection::buildAad(uint16_t msgType, uint64_t seq) {
     return aad;
 }
 
-bool SecureConnection::sendMessage(MsgType type, const QByteArray& payload) {
-    if (!isOpen()) {
-        return false;
-    }
-
+bool SecureConnection::writeEncodedFrame(MsgType type, const QByteArray& payload) {
     const uint16_t rawType = static_cast<uint16_t>(type);
     QByteArray body;
     if (m_encrypted) {
@@ -144,7 +163,7 @@ bool SecureConnection::sendMessage(MsgType type, const QByteArray& payload) {
         const qint64 written = m_socket->write(frame);
         if (written > 0) {
             m_bytesSent.fetch_add(static_cast<uint64_t>(written));
-            m_pendingBytes.store(m_socket->bytesToWrite());
+            m_transportPending.store(m_socket->bytesToWrite());
             return true;
         }
         return false;
@@ -159,8 +178,92 @@ bool SecureConnection::sendMessage(MsgType type, const QByteArray& payload) {
     return false;
 }
 
+void SecureConnection::updateQueuedBytesAtomic() {
+    qint64 total = 0;
+    for (const auto& q : m_queues) {
+        for (const auto& item : q) {
+            total += item.payload.size() + kFrameHeaderSize;
+        }
+    }
+    m_queuedBytes.store(total);
+}
+
+void SecureConnection::flushOutgoingQueues() {
+    if (!isOpen()) {
+        if (m_flushTimer && m_flushTimer->isActive()) {
+            m_flushTimer->stop();
+        }
+        return;
+    }
+
+    auto& criticalQ = m_queues[static_cast<size_t>(PacketPriority::Critical)];
+    auto& mediaQ    = m_queues[static_cast<size_t>(PacketPriority::Media)];
+    auto& bulkQ     = m_queues[static_cast<size_t>(PacketPriority::Bulk)];
+
+    // 1. Always drain Critical queue immediately (Handshake, Input, Ping/Pong, Control)
+    while (!criticalQ.empty()) {
+        PendingFrame item = std::move(criticalQ.front());
+        criticalQ.pop_front();
+        if (!writeEncodedFrame(item.type, item.payload)) {
+            break;
+        }
+    }
+
+    // 2. Drain Media queue (Audio/Video/Config/Clipboard) while transport backlog < 512 KB
+    while (!mediaQ.empty() && transportPendingBytes() < kMediaBackpressureBytes) {
+        PendingFrame item = std::move(mediaQ.front());
+        mediaQ.pop_front();
+        if (!writeEncodedFrame(item.type, item.payload)) {
+            break;
+        }
+    }
+
+    // 3. Drain Bulk queue (File transfer) ONLY when Critical & Media are empty AND transport backlog < 64 KB
+    while (criticalQ.empty() && mediaQ.empty() && !bulkQ.empty() &&
+           transportPendingBytes() < kBulkBackpressureBytes) {
+        PendingFrame item = std::move(bulkQ.front());
+        bulkQ.pop_front();
+        if (!writeEncodedFrame(item.type, item.payload)) {
+            break;
+        }
+    }
+
+    updateQueuedBytesAtomic();
+
+    const bool hasPending = !criticalQ.empty() || !mediaQ.empty() || !bulkQ.empty();
+    if (m_flushTimer) {
+        if (hasPending && !m_flushTimer->isActive()) {
+            m_flushTimer->start();
+        } else if (!hasPending && m_flushTimer->isActive()) {
+            m_flushTimer->stop();
+        }
+    }
+}
+
+bool SecureConnection::sendMessage(MsgType type, const QByteArray& payload) {
+    if (!isOpen()) {
+        return false;
+    }
+    if (static_cast<uint32_t>(payload.size()) > kMaxPacketPayloadSize) {
+        NYAN_LOG_ERROR("Net", QStringLiteral("Outgoing payload exceeded max size (%1)").arg(payload.size()));
+        return false;
+    }
+
+    const size_t idx = static_cast<size_t>(priorityForMsgType(type));
+    m_queues[idx].push_back(PendingFrame{type, payload});
+    flushOutgoingQueues();
+    return true;
+}
+
 void SecureConnection::closeConnection() {
-    m_pendingBytes.store(0);
+    if (m_flushTimer) {
+        m_flushTimer->stop();
+    }
+    for (auto& q : m_queues) {
+        q.clear();
+    }
+    m_transportPending.store(0);
+    m_queuedBytes.store(0);
     if (m_socket) {
         m_socket->disconnectFromHost();
         if (m_socket->state() != QAbstractSocket::UnconnectedState) {

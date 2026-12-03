@@ -133,6 +133,9 @@ struct MfH264Encoder::Impl {
     int height = 0;
     int fps = 30;
     QualityPreset quality = QualityPreset::Balanced;
+    uint32_t baseBitrate = 4'000'000;
+    uint32_t appliedBitrate = 4'000'000;
+    float abrScale = 1.0f;
     uint64_t sampleIndex = 0;
     bool outputProvidesSamples = false;
     DWORD outputBufSize = 0;
@@ -271,6 +274,9 @@ bool MfH264Encoder::configure(int width, int height, int fps, QualityPreset qual
     m_impl->height = encH;
     m_impl->fps = fps;
     m_impl->quality = quality;
+    m_impl->baseBitrate = bitrate;
+    m_impl->appliedBitrate = bitrate;
+    m_impl->abrScale = 1.0f;
     m_impl->sampleIndex = 0;
     m_impl->nv12Buf.resize(static_cast<size_t>(encW) * static_cast<size_t>(encH) * 3 / 2);
     m_impl->initialized = true;
@@ -280,6 +286,23 @@ bool MfH264Encoder::configure(int width, int height, int fps, QualityPreset qual
                               .arg(fps)
                               .arg(bitrate / 1000));
     return true;
+}
+
+void MfH264Encoder::setDynamicBitrateScale(float scale01) {
+    const float clamped = std::clamp(scale01, 0.25f, 1.0f);
+    m_impl->abrScale = clamped;
+    if (!m_impl->initialized || !m_impl->codecApi) {
+        return;
+    }
+    const uint32_t target = std::max<uint32_t>(300'000u, static_cast<uint32_t>(m_impl->baseBitrate * clamped));
+    if (std::abs(static_cast<int64_t>(target) - static_cast<int64_t>(m_impl->appliedBitrate)) >= 120'000) {
+        VARIANT var{};
+        var.vt = VT_UI4;
+        var.ulVal = target;
+        if (SUCCEEDED(m_impl->codecApi->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &var))) {
+            m_impl->appliedBitrate = target;
+        }
+    }
 }
 
 void MfH264Encoder::reset() {

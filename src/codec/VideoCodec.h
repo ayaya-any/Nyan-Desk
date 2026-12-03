@@ -22,6 +22,7 @@ public:
     virtual ~IVideoEncoder() = default;
     virtual bool configure(int width, int height, int fps, QualityPreset quality) = 0;
     virtual bool encode(const CapturedFrame& frame, bool forceKeyFrame, EncodedVideoPacket& outPacket) = 0;
+    virtual void setDynamicBitrateScale(float scale01) { (void)scale01; }
     virtual void reset() = 0;
     virtual VideoCodecType codecType() const = 0;
 };

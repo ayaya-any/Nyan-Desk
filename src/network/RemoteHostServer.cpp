@@ -1,16 +1,15 @@
 #include "network/RemoteHostServer.h"
-#include "codec/AudioCodec.h"
 #include "core/AppSettings.h"
 #include "core/Logger.h"
 #include "input/InputInjector.h"
 
 #include <QClipboard>
-#include <QDataStream>
 #include <QDateTime>
 #include <QGuiApplication>
 #include <QMetaObject>
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 
 namespace nyandesk {
 
@@ -86,6 +85,12 @@ void HostClientSession::sendServerHello() {
     hello.hasUnattendedPassword = cfg.hasUnattendedPassword();
     hello.unattendedSalt = cfg.unattendedSalt();
 
+    // Sign ephemeral ECDH public key + nonce + deviceId with host's long-term ECDSA-P256 identity key (anti-MITM TOFU)
+    hello.identityPubKey = cfg.hostIdentityPublicKey();
+    const QByteArray challengeHash = crypto::buildIdentityChallengeHash(
+        hello.serverEcdhPubKey, hello.serverNonce, hello.deviceId);
+    hello.identitySignature = cfg.signHostIdentityChallenge(challengeHash);
+
     m_conn->sendMessage(MsgType::ServerHello, serializeServerHello(hello));
 }
 
@@ -96,7 +101,7 @@ void HostClientSession::handleClientHello(const QByteArray& payload) {
         return;
     }
     if (cli.protocolVersion != kProtocolVersion) {
-        finalizeAuth(false, {}, QStringLiteral("协议版本不兼容"));
+        finalizeAuth(false, {}, QStringLiteral("协议版本不兼容 (需要 NyanWire v%1)").arg(kProtocolVersion));
         return;
     }
 
@@ -117,14 +122,14 @@ void HostClientSession::handleClientHello(const QByteArray& payload) {
     auto& cfg = AppSettings::instance();
     bool pwdOk = false;
 
-    // 1. Check temporary session password
-    const QByteArray tempDigest = crypto::sha256(cfg.tempPassword().toUtf8());
+    // 1. Check temporary session password (PBKDF2-HMAC-SHA256 10,000 iterations bound to host deviceId)
+    const QByteArray tempDigest = crypto::hashTempPassword(cfg.tempPassword(), cfg.deviceId());
     const QByteArray expectedTempProof = crypto::computeAuthProof(m_pendingKeys.authKey, tempDigest, m_serverNonce, cli.clientNonce);
     if (crypto::constantTimeEqual(cli.tempPasswordProof, expectedTempProof)) {
         pwdOk = true;
     }
 
-    // 2. Check optional unattended access password
+    // 2. Check optional unattended access password (PBKDF2-HMAC-SHA256 10,000 iterations)
     if (!pwdOk && cfg.hasUnattendedPassword() && !cli.unattendedProof.isEmpty()) {
         const QByteArray expectedUnattended = crypto::computeAuthProof(m_pendingKeys.authKey, cfg.unattendedHash(), m_serverNonce, cli.clientNonce);
         if (crypto::constantTimeEqual(cli.unattendedProof, expectedUnattended)) {
@@ -180,7 +185,7 @@ void HostClientSession::finalizeAuth(bool accepted, const SessionPermissions& pe
     }
 
     m_authenticated = true;
-    NYAN_LOG_INFO("Host", QStringLiteral("Session %1 authenticated from %2 (%3) with AES-256-GCM")
+    NYAN_LOG_INFO("Host", QStringLiteral("Session %1 authenticated from %2 (%3) with AES-256-GCM (NyanWire v2)")
                               .arg(m_sessionId)
                               .arg(m_clientName, m_peerIp));
     emit authenticated(m_sessionId);
@@ -226,9 +231,15 @@ void HostClientSession::onMessageReceived(MsgType type, const QByteArray& payloa
     }
 
     switch (type) {
-        case MsgType::Ping:
+        case MsgType::Ping: {
+            int64_t ts = 0;
+            uint32_t reportedRtt = 0;
+            if (deserializePingPayload(payload, ts, reportedRtt) && reportedRtt > 0) {
+                m_clientRttMs.store(static_cast<int>(reportedRtt));
+            }
             m_conn->sendMessage(MsgType::Pong, payload);
             break;
+        }
 
         case MsgType::SessionConfig: {
             SessionConfigMsg cfg;
@@ -247,34 +258,63 @@ void HostClientSession::onMessageReceived(MsgType type, const QByteArray& payloa
                     if (!m_audioCapture->isRunning()) {
                         m_audioCapture->start([this](const int16_t* samples, size_t frames) {
                             if (!m_streaming.load()) return;
-                            AudioFrameMsg af;
-                            af.seq = m_audioSeq.fetch_add(1);
-                            af.sampleRate = WasapiCapture::kTargetSampleRate;
-                            af.channels = WasapiCapture::kTargetChannels;
-                            af.codec = 1; // IMA-ADPCM
-                            af.payload = ImaAdpcmStereoCodec::encode(samples, frames);
-                            QByteArray serialized = serializeAudioFrame(af);
-                            QMetaObject::invokeMethod(this, [this, data = std::move(serialized)]() {
-                                if (m_conn && m_conn->isOpen() && m_conn->pendingBytesToWrite() < 2 * 1024 * 1024) {
-                                    m_conn->sendMessage(MsgType::AudioFrame, data);
+
+                            AudioCodecType wantedAudio = AudioCodecType::Opus;
+                            {
+                                std::lock_guard<std::mutex> lock(m_cfgMutex);
+                                wantedAudio = m_config.preferredAudioCodec;
+                            }
+
+                            auto dispatchAudioFrame = [this](uint8_t codecId, QByteArray&& encodedPayload) {
+                                if (encodedPayload.isEmpty()) return;
+                                AudioFrameMsg af;
+                                af.seq = m_audioSeq.fetch_add(1);
+                                af.sampleRate = WasapiCapture::kTargetSampleRate;
+                                af.channels = WasapiCapture::kTargetChannels;
+                                af.codec = codecId;
+                                af.payload = std::move(encodedPayload);
+                                QByteArray serialized = serializeAudioFrame(af);
+                                QMetaObject::invokeMethod(this, [this, data = std::move(serialized)]() {
+                                    if (m_conn && m_conn->isOpen() && m_conn->pendingBytesToWrite() < 512 * 1024) {
+                                        m_conn->sendMessage(MsgType::AudioFrame, data);
+                                    }
+                                }, Qt::QueuedConnection);
+                            };
+
+                            if (wantedAudio == AudioCodecType::Opus) {
+                                std::lock_guard<std::mutex> audioLock(m_audioMutex);
+                                if (!m_opusEncoder) {
+                                    auto enc = std::make_unique<OpusStereoCodec>();
+                                    if (enc->initEncoder(48000)) {
+                                        m_opusEncoder = std::move(enc);
+                                    }
                                 }
-                            }, Qt::QueuedConnection);
+                                if (m_opusEncoder) {
+                                    auto packets = m_opusEncoder->encodePcm(samples, frames);
+                                    for (auto& pkt : packets) {
+                                        dispatchAudioFrame(static_cast<uint8_t>(AudioCodecType::Opus), std::move(pkt));
+                                    }
+                                    return;
+                                }
+                            }
+
+                            // Automatic fallback to packed 10-byte IMA-ADPCM (~384 kbps)
+                            dispatchAudioFrame(static_cast<uint8_t>(AudioCodecType::ImaAdpcm),
+                                               ImaAdpcmStereoCodec::encode(samples, frames));
                         });
                     }
                 } else if (m_audioCapture && m_audioCapture->isRunning()) {
                     m_audioCapture->stop();
+                    std::lock_guard<std::mutex> audioLock(m_audioMutex);
+                    if (m_opusEncoder) m_opusEncoder->reset();
                 }
             }
             break;
         }
 
         case MsgType::SwitchMonitor: {
-            QDataStream ds(payload);
-            ds.setVersion(QDataStream::Qt_6_0);
-            ds.setByteOrder(QDataStream::BigEndian);
             int32_t idx = 0;
-            ds >> idx;
-            if (ds.status() == QDataStream::Ok) {
+            if (deserializeSwitchMonitor(payload, idx)) {
                 std::lock_guard<std::mutex> lock(m_cfgMutex);
                 m_targetMonitorIndex = idx;
                 m_monitorChanged = true;
@@ -366,6 +406,10 @@ void HostClientSession::stopMediaWorkers() {
         m_audioCapture->stop();
         m_audioCapture.reset();
     }
+    {
+        std::lock_guard<std::mutex> audioLock(m_audioMutex);
+        m_opusEncoder.reset();
+    }
     if (m_videoThread.joinable()) {
         m_videoThread.join();
     }
@@ -389,6 +433,12 @@ void HostClientSession::videoCaptureLoop() {
     uint64_t frameId = 0;
     bool h264FailedPermanently = false;
 
+    // Adaptive Bitrate (ABR) & congestion drop/recovery controller state
+    float abrScale = 1.0f;
+    float appliedAbrScale = 1.0f;
+    bool droppedDueToCongestion = false;
+    auto lastAbrUpdate = std::chrono::steady_clock::now();
+
     CapturedFrame frame;
 
     while (m_streaming.load()) {
@@ -407,7 +457,6 @@ void HostClientSession::videoCaptureLoop() {
         }
 
         const int targetFps = std::clamp<int>(desiredCfg.targetFps, 10, 60);
-        const auto frameInterval = std::chrono::milliseconds(1000 / targetFps);
         const auto loopStart = std::chrono::steady_clock::now();
 
         if (needSwitchMon) {
@@ -429,14 +478,44 @@ void HostClientSession::videoCaptureLoop() {
             needKey = true;
         }
 
-        // Apply lock-free socket backpressure to prevent bufferbloat without blocking main thread
+        // Real-time ABR congestion check using transport pending backlog + RTT telemetry
         const qint64 pendingBytes = m_conn ? m_conn->pendingBytesToWrite() : 0;
-        if (pendingBytes > 2 * 1024 * 1024) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        const int udpRtt = m_conn ? m_conn->estimatedRttMs() : -1;
+        const int rttMs = (udpRtt > 0) ? udpRtt : m_clientRttMs.load();
+
+        const auto sinceAbr = std::chrono::duration_cast<std::chrono::milliseconds>(loopStart - lastAbrUpdate).count();
+        if (sinceAbr >= 250) {
+            lastAbrUpdate = loopStart;
+            if (pendingBytes > 320 * 1024) {
+                abrScale = std::max(0.25f, abrScale * 0.75f);
+            } else if (pendingBytes > 128 * 1024 || rttMs > 120) {
+                abrScale = std::max(0.25f, abrScale * 0.85f);
+            } else if (pendingBytes < 64 * 1024 && (rttMs <= 0 || rttMs < 60)) {
+                abrScale = std::min(1.0f, abrScale + 0.05f);
+            }
+            m_abrScale.store(abrScale);
+        }
+
+        // Severe congestion (> 320 KB backlog): skip encoding non-keyframes to drain bufferbloat
+        if (pendingBytes > 320 * 1024) {
+            droppedDueToCongestion = true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
             continue;
         }
 
-        const CaptureStatus capStatus = capMgr.capture(frame, std::min(30, 1000 / targetFps));
+        // Once queue drains below 96 KB after a congestion drop, force a clean IDR keyframe
+        if (droppedDueToCongestion && pendingBytes < 96 * 1024) {
+            droppedDueToCongestion = false;
+            needKey = true;
+        }
+
+        // Moderate congestion (> 128 KB or RTT > 120ms): halve effective capture FPS
+        const int effectiveFps = (pendingBytes > 128 * 1024 || rttMs > 120)
+                                     ? std::max(10, targetFps / 2)
+                                     : targetFps;
+        const auto frameInterval = std::chrono::milliseconds(1000 / effectiveFps);
+
+        const CaptureStatus capStatus = capMgr.capture(frame, std::min(30, 1000 / effectiveFps));
         if (capStatus == CaptureStatus::Ok && frame.width > 0 && frame.height > 0) {
             VideoCodecType wantedCodec = desiredCfg.preferredCodec;
             if (wantedCodec == VideoCodecType::H264 && h264FailedPermanently) {
@@ -458,12 +537,18 @@ void HostClientSession::videoCaptureLoop() {
                 currentCodec = wantedCodec;
                 currentQuality = desiredCfg.quality;
                 currentFps = targetFps;
+                appliedAbrScale = 1.0f;
                 needKey = true;
                 {
                     std::lock_guard<std::mutex> lock(m_cfgMutex);
                     m_activeCodec = currentCodec;
                     m_activeBackendName = capMgr.activeBackendName();
                 }
+            }
+
+            if (encoder && std::abs(abrScale - appliedAbrScale) >= 0.04f) {
+                encoder->setDynamicBitrateScale(abrScale);
+                appliedAbrScale = abrScale;
             }
 
             EncodedVideoPacket packet;
@@ -522,7 +607,9 @@ bool RemoteHostServer::startListening(uint16_t port) {
         m_server->close();
     }
 
-    if (!m_server->listen(QHostAddress::AnyIPv4, port)) {
+    // Prefer dual-stack IPv6+IPv4 listen so both IPv6 direct and IPv4 LAN connections work seamlessly
+    if (!m_server->listen(QHostAddress::Any, port) &&
+        !m_server->listen(QHostAddress::AnyIPv4, port)) {
         m_lastError = m_server->errorString();
         NYAN_LOG_ERROR("Host", QStringLiteral("Failed to listen on port %1: %2").arg(port).arg(m_lastError));
         emit listeningStateChanged(false, port);
@@ -530,7 +617,7 @@ bool RemoteHostServer::startListening(uint16_t port) {
     }
 
     m_lastError.clear();
-    NYAN_LOG_INFO("Host", QStringLiteral("RemoteHostServer listening on TCP port %1").arg(m_server->serverPort()));
+    NYAN_LOG_INFO("Host", QStringLiteral("RemoteHostServer listening on dual-stack TCP port %1").arg(m_server->serverPort()));
     emit listeningStateChanged(true, m_server->serverPort());
     return true;
 }

@@ -124,6 +124,34 @@ QByteArray hkdfSha256(const QByteArray& ikm, const QByteArray& salt, const QByte
     return okm;
 }
 
+QByteArray pbkdf2HmacSha256(const QByteArray& password, const QByteArray& salt, uint32_t iterations, qsizetype outLen) {
+    if (outLen <= 0 || iterations == 0) {
+        return {};
+    }
+    BCRYPT_ALG_HANDLE hAlg = nullptr;
+    if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, nullptr, BCRYPT_ALG_HANDLE_HMAC_FLAG))) {
+        return {};
+    }
+
+    QByteArray out(outLen, Qt::Uninitialized);
+    uint8_t emptyByte = 0;
+    PUCHAR pwPtr = password.isEmpty() ? &emptyByte : reinterpret_cast<PUCHAR>(const_cast<char*>(password.constData()));
+    PUCHAR saltPtr = salt.isEmpty() ? &emptyByte : reinterpret_cast<PUCHAR>(const_cast<char*>(salt.constData()));
+
+    const NTSTATUS status = BCryptDeriveKeyPBKDF2(
+        hAlg,
+        pwPtr,
+        static_cast<ULONG>(password.size()),
+        saltPtr,
+        static_cast<ULONG>(salt.size()),
+        static_cast<ULONGLONG>(iterations),
+        reinterpret_cast<PUCHAR>(out.data()),
+        static_cast<ULONG>(outLen),
+        0);
+    BCryptCloseAlgorithmProvider(hAlg, 0);
+    return BCRYPT_SUCCESS(status) ? out : QByteArray{};
+}
+
 bool constantTimeEqual(const QByteArray& a, const QByteArray& b) {
     if (a.size() != b.size()) {
         return false;
@@ -136,10 +164,225 @@ bool constantTimeEqual(const QByteArray& a, const QByteArray& b) {
 }
 
 QByteArray hashPassword(const QString& password, const QByteArray& salt) {
-    QByteArray combined;
-    combined.append(salt);
-    combined.append(password.toUtf8());
-    return sha256(combined);
+    return pbkdf2HmacSha256(password.toUtf8(), salt, kPasswordKdfIterations, 32);
+}
+
+QByteArray hashTempPassword(const QString& password, const QString& hostDeviceId) {
+    const QByteArray salt = QByteArrayLiteral("NyanDesk-TempPw-v2:") + hostDeviceId.toUtf8();
+    return pbkdf2HmacSha256(password.toUtf8(), salt, kPasswordKdfIterations, 32);
+}
+
+QString formatSha256Fingerprint(const QByteArray& rawBytes) {
+    if (rawBytes.isEmpty()) return {};
+    const QByteArray digest = sha256(rawBytes);
+    if (digest.size() != 32) return {};
+    QString out;
+    out.reserve(32 * 3 - 1);
+    for (int i = 0; i < digest.size(); ++i) {
+        if (i > 0) out.append(QLatin1Char(':'));
+        out.append(QStringLiteral("%1").arg(static_cast<uint8_t>(digest[i]), 2, 16, QLatin1Char('0')).toUpper());
+    }
+    return out;
+}
+
+QByteArray buildIdentityChallengeHash(const QByteArray& serverEcdhPubKey64,
+                                      const QByteArray& serverNonce32,
+                                      const QString& hostDeviceId) {
+    QByteArray msg;
+    msg.reserve(32 + serverEcdhPubKey64.size() + serverNonce32.size() + hostDeviceId.size());
+    msg.append("NyanDesk-Identity-v2:");
+    msg.append(serverEcdhPubKey64);
+    msg.append(serverNonce32);
+    msg.append(hostDeviceId.toUtf8());
+    return sha256(msg);
+}
+
+// ---------------- EcdsaIdentityKeyPair ----------------
+
+struct EcdsaIdentityKeyPair::Impl {
+    BCRYPT_ALG_HANDLE hAlg = nullptr;
+    BCRYPT_KEY_HANDLE hKey = nullptr;
+    QByteArray pubKeyRaw;
+
+    ~Impl() {
+        cleanup();
+    }
+
+    void cleanup() {
+        if (hKey) {
+            BCryptDestroyKey(hKey);
+            hKey = nullptr;
+        }
+        if (hAlg) {
+            BCryptCloseAlgorithmProvider(hAlg, 0);
+            hAlg = nullptr;
+        }
+        pubKeyRaw.clear();
+    }
+
+    bool extractPublicKey() {
+        ULONG blobSize = 0;
+        if (!BCRYPT_SUCCESS(BCryptExportKey(hKey, nullptr, BCRYPT_ECCPUBLIC_BLOB, nullptr, 0, &blobSize, 0))) {
+            return false;
+        }
+        if (blobSize != sizeof(BCRYPT_ECCKEY_BLOB) + 64) {
+            return false;
+        }
+        std::vector<uint8_t> blob(blobSize);
+        if (!BCRYPT_SUCCESS(BCryptExportKey(hKey, nullptr, BCRYPT_ECCPUBLIC_BLOB, blob.data(), blobSize, &blobSize, 0))) {
+            return false;
+        }
+        pubKeyRaw = QByteArray(reinterpret_cast<const char*>(blob.data() + sizeof(BCRYPT_ECCKEY_BLOB)), 64);
+        return true;
+    }
+};
+
+EcdsaIdentityKeyPair::EcdsaIdentityKeyPair() : m_impl(std::make_unique<Impl>()) {}
+EcdsaIdentityKeyPair::~EcdsaIdentityKeyPair() = default;
+
+bool EcdsaIdentityKeyPair::generate() {
+    m_impl->cleanup();
+    if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&m_impl->hAlg, BCRYPT_ECDSA_P256_ALGORITHM, nullptr, 0))) {
+        return false;
+    }
+    if (!BCRYPT_SUCCESS(BCryptGenerateKeyPair(m_impl->hAlg, &m_impl->hKey, 256, 0))) {
+        m_impl->cleanup();
+        return false;
+    }
+    if (!BCRYPT_SUCCESS(BCryptFinalizeKeyPair(m_impl->hKey, 0))) {
+        m_impl->cleanup();
+        return false;
+    }
+    if (!m_impl->extractPublicKey()) {
+        m_impl->cleanup();
+        return false;
+    }
+    return true;
+}
+
+bool EcdsaIdentityKeyPair::importPrivateBlob(const QByteArray& privBlob) {
+    m_impl->cleanup();
+    if (privBlob.size() < static_cast<qsizetype>(sizeof(BCRYPT_ECCKEY_BLOB) + 96)) {
+        return false;
+    }
+    if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&m_impl->hAlg, BCRYPT_ECDSA_P256_ALGORITHM, nullptr, 0))) {
+        return false;
+    }
+    if (!BCRYPT_SUCCESS(BCryptImportKeyPair(m_impl->hAlg,
+                                            nullptr,
+                                            BCRYPT_ECCPRIVATE_BLOB,
+                                            &m_impl->hKey,
+                                            reinterpret_cast<PUCHAR>(const_cast<char*>(privBlob.constData())),
+                                            static_cast<ULONG>(privBlob.size()),
+                                            0))) {
+        m_impl->cleanup();
+        return false;
+    }
+    if (!m_impl->extractPublicKey()) {
+        m_impl->cleanup();
+        return false;
+    }
+    return true;
+}
+
+QByteArray EcdsaIdentityKeyPair::exportPrivateBlob() const {
+    if (!isValid()) return {};
+    ULONG blobSize = 0;
+    if (!BCRYPT_SUCCESS(BCryptExportKey(m_impl->hKey, nullptr, BCRYPT_ECCPRIVATE_BLOB, nullptr, 0, &blobSize, 0))) {
+        return {};
+    }
+    QByteArray out(static_cast<qsizetype>(blobSize), Qt::Uninitialized);
+    if (!BCRYPT_SUCCESS(BCryptExportKey(m_impl->hKey,
+                                        nullptr,
+                                        BCRYPT_ECCPRIVATE_BLOB,
+                                        reinterpret_cast<PUCHAR>(out.data()),
+                                        blobSize,
+                                        &blobSize,
+                                        0))) {
+        return {};
+    }
+    return out;
+}
+
+bool EcdsaIdentityKeyPair::isValid() const {
+    return m_impl->hKey != nullptr && m_impl->pubKeyRaw.size() == 64;
+}
+
+QByteArray EcdsaIdentityKeyPair::publicKey() const {
+    return m_impl->pubKeyRaw;
+}
+
+QString EcdsaIdentityKeyPair::fingerprint() const {
+    return formatSha256Fingerprint(m_impl->pubKeyRaw);
+}
+
+QByteArray EcdsaIdentityKeyPair::signHash(const QByteArray& hash32) const {
+    if (!isValid() || hash32.size() != 32) return {};
+    ULONG sigSize = 0;
+    if (!BCRYPT_SUCCESS(BCryptSignHash(m_impl->hKey,
+                                       nullptr,
+                                       reinterpret_cast<PUCHAR>(const_cast<char*>(hash32.constData())),
+                                       32,
+                                       nullptr,
+                                       0,
+                                       &sigSize,
+                                       0))) {
+        return {};
+    }
+    if (sigSize != 64) return {};
+    QByteArray sig(64, Qt::Uninitialized);
+    if (!BCRYPT_SUCCESS(BCryptSignHash(m_impl->hKey,
+                                       nullptr,
+                                       reinterpret_cast<PUCHAR>(const_cast<char*>(hash32.constData())),
+                                       32,
+                                       reinterpret_cast<PUCHAR>(sig.data()),
+                                       64,
+                                       &sigSize,
+                                       0))) {
+        return {};
+    }
+    return sig;
+}
+
+bool verifyEcdsaP256Signature(const QByteArray& peerPublicKey64,
+                              const QByteArray& hash32,
+                              const QByteArray& signature64) {
+    if (peerPublicKey64.size() != 64 || hash32.size() != 32 || signature64.size() != 64) {
+        return false;
+    }
+    BCRYPT_ALG_HANDLE hAlg = nullptr;
+    if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_ECDSA_P256_ALGORITHM, nullptr, 0))) {
+        return false;
+    }
+
+    std::vector<uint8_t> blob(sizeof(BCRYPT_ECCKEY_BLOB) + 64);
+    auto* hdr = reinterpret_cast<BCRYPT_ECCKEY_BLOB*>(blob.data());
+    hdr->dwMagic = BCRYPT_ECDSA_PUBLIC_P256_MAGIC;
+    hdr->cbKey = 32;
+    std::memcpy(blob.data() + sizeof(BCRYPT_ECCKEY_BLOB), peerPublicKey64.constData(), 64);
+
+    BCRYPT_KEY_HANDLE hKey = nullptr;
+    bool ok = false;
+    if (BCRYPT_SUCCESS(BCryptImportKeyPair(hAlg,
+                                           nullptr,
+                                           BCRYPT_ECCPUBLIC_BLOB,
+                                           &hKey,
+                                           blob.data(),
+                                           static_cast<ULONG>(blob.size()),
+                                           0))) {
+        const NTSTATUS st = BCryptVerifySignature(
+            hKey,
+            nullptr,
+            reinterpret_cast<PUCHAR>(const_cast<char*>(hash32.constData())),
+            32,
+            reinterpret_cast<PUCHAR>(const_cast<char*>(signature64.constData())),
+            64,
+            0);
+        ok = BCRYPT_SUCCESS(st);
+        BCryptDestroyKey(hKey);
+    }
+    BCryptCloseAlgorithmProvider(hAlg, 0);
+    return ok;
 }
 
 // ---------------- EcdhKeyPair ----------------

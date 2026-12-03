@@ -85,7 +85,89 @@ private slots:
         QVERIFY(emptyDec.isEmpty());
     }
 
+    void testEcdsaIdentityAndPbkdf2() {
+        crypto::EcdsaIdentityKeyPair idKey;
+        QVERIFY(idKey.generate());
+        QCOMPARE(idKey.publicKey().size(), 64);
+        QVERIFY(idKey.fingerprint().contains(QLatin1Char(':')));
+
+        // Export & re-import persistence round-trip
+        const QByteArray blob = idKey.exportPrivateBlob();
+        QVERIFY(!blob.isEmpty());
+        crypto::EcdsaIdentityKeyPair reloaded;
+        QVERIFY(reloaded.importPrivateBlob(blob));
+        QCOMPARE(reloaded.publicKey(), idKey.publicKey());
+        QCOMPARE(reloaded.fingerprint(), idKey.fingerprint());
+
+        // Sign challenge hash -> 64-byte IEEE P1363 (R || S)
+        const QByteArray ecdhPub = crypto::randomBytes(64);
+        const QByteArray nonce = crypto::randomBytes(32);
+        const QByteArray challenge = crypto::buildIdentityChallengeHash(ecdhPub, nonce, QStringLiteral("123456789"));
+        QCOMPARE(challenge.size(), 32);
+
+        const QByteArray sig = reloaded.signHash(challenge);
+        QCOMPARE(sig.size(), 64);
+        QVERIFY(crypto::verifyEcdsaP256Signature(idKey.publicKey(), challenge, sig));
+
+        // Tampered signature & tampered challenge must fail
+        QByteArray badSig = sig;
+        badSig[10] = static_cast<char>(badSig[10] ^ 0x55);
+        QVERIFY(!crypto::verifyEcdsaP256Signature(idKey.publicKey(), challenge, badSig));
+
+        QByteArray badChallenge = challenge;
+        badChallenge[0] = static_cast<char>(badChallenge[0] ^ 0x01);
+        QVERIFY(!crypto::verifyEcdsaP256Signature(idKey.publicKey(), badChallenge, sig));
+
+        // PBKDF2-HMAC-SHA256 10,000 iterations deterministic & device-bound
+        const QByteArray d1 = crypto::hashTempPassword(QStringLiteral("Nyan99"), QStringLiteral("111222333"));
+        const QByteArray d2 = crypto::hashTempPassword(QStringLiteral("Nyan99"), QStringLiteral("111222333"));
+        const QByteArray d3 = crypto::hashTempPassword(QStringLiteral("Nyan99"), QStringLiteral("999888777"));
+        QCOMPARE(d1.size(), 32);
+        QCOMPARE(d1, d2);
+        QVERIFY(d1 != d3);
+    }
+
     void testProtocolRoundTrip() {
+        ServerHelloMsg sh;
+        sh.hostName = QStringLiteral("测试主机-Win11");
+        sh.deviceId = QStringLiteral("123456789");
+        sh.serverEcdhPubKey = crypto::randomBytes(64);
+        sh.serverNonce = crypto::randomBytes(32);
+        sh.hasUnattendedPassword = true;
+        sh.unattendedSalt = crypto::randomBytes(16);
+        sh.identityPubKey = crypto::randomBytes(64);
+        sh.identitySignature = crypto::randomBytes(64);
+
+        ServerHelloMsg shOut;
+        QVERIFY(deserializeServerHello(serializeServerHello(sh), shOut));
+        QCOMPARE(shOut.protocolVersion, kProtocolVersion);
+        QCOMPARE(shOut.hostName, sh.hostName);
+        QCOMPARE(shOut.deviceId, sh.deviceId);
+        QCOMPARE(shOut.identityPubKey, sh.identityPubKey);
+        QCOMPARE(shOut.identitySignature, sh.identitySignature);
+
+        SessionConfigMsg sc;
+        sc.preferredCodec = VideoCodecType::H264;
+        sc.quality = QualityPreset::High;
+        sc.targetFps = 60;
+        sc.audioEnabled = true;
+        sc.clipboardEnabled = false;
+        sc.preferredAudioCodec = AudioCodecType::Opus;
+        SessionConfigMsg scOut;
+        QVERIFY(deserializeSessionConfig(serializeSessionConfig(sc), scOut));
+        QCOMPARE(scOut.preferredAudioCodec, AudioCodecType::Opus);
+        QCOMPARE(scOut.targetFps, static_cast<uint8_t>(60));
+
+        int64_t tsOut = 0;
+        uint32_t rttOut = 0;
+        QVERIFY(deserializePingPayload(serializePingPayload(1700000000123LL, 37), tsOut, rttOut));
+        QCOMPARE(tsOut, 1700000000123LL);
+        QCOMPARE(rttOut, 37u);
+
+        int32_t monOut = -1;
+        QVERIFY(deserializeSwitchMonitor(serializeSwitchMonitor(2), monOut));
+        QCOMPARE(monOut, 2);
+
         AuthResultMsg ar;
         ar.accepted = true;
         ar.activeMonitor = 1;
@@ -101,6 +183,7 @@ private slots:
         QCOMPARE(arOut.permissions.allowClipboard, false);
         QCOMPARE(arOut.monitors.size(), 2);
         QCOMPARE(arOut.monitors[1].width, 2560);
+        QVERIFY(std::abs(arOut.monitors[1].dpiScale - 1.5f) < 1e-5f);
 
         MouseEventMsg mv{MouseAction::WheelVertical, 0.42, 0.73, 120};
         MouseEventMsg mvOut;
@@ -229,6 +312,8 @@ private slots:
         }
 
         const QByteArray compressed = ImaAdpcmStereoCodec::encode(pcm.data(), frames);
+        // Verify exact 10-byte packed header (no struct tail padding)
+        QCOMPARE(compressed.size(), static_cast<qsizetype>(ImaAdpcmStereoCodec::kHeaderSize + (frames - 1)));
         QVERIFY(compressed.size() < static_cast<qsizetype>(pcm.size() * sizeof(int16_t) / 3));
 
         std::vector<int16_t> decoded;
@@ -241,6 +326,87 @@ private slots:
         }
         const double meanErr = errSum / static_cast<double>(pcm.size());
         QVERIFY2(meanErr < 400.0, qPrintable(QStringLiteral("ADPCM mean error too high: %1").arg(meanErr)));
+    }
+
+    void testAudioOpusCodec() {
+        OpusStereoCodec enc, dec;
+        QVERIFY(enc.initEncoder(48000));
+        QVERIFY(dec.initDecoder());
+
+        constexpr size_t frames = OpusStereoCodec::kFrameSamples; // 960 = 20ms @ 48 kHz
+        std::vector<int16_t> pcm(frames * 2);
+        for (size_t i = 0; i < frames; ++i) {
+            const double t = static_cast<double>(i) / 48000.0;
+            pcm[i * 2 + 0] = static_cast<int16_t>(std::sin(2.0 * 3.14159265 * 440.0 * t) * 18000.0);
+            pcm[i * 2 + 1] = static_cast<int16_t>(std::cos(2.0 * 3.14159265 * 660.0 * t) * 16000.0);
+        }
+
+        const auto packets = enc.encodePcm(pcm.data(), frames);
+        QCOMPARE(packets.size(), static_cast<size_t>(1));
+        QVERIFY2(packets[0].size() > 10 && packets[0].size() < 260,
+                 qPrintable(QStringLiteral("Unexpected Opus 48kbps packet size: %1").arg(packets[0].size())));
+
+        std::vector<int16_t> decoded;
+        QVERIFY(dec.decodePacket(packets[0], decoded));
+        QCOMPARE(decoded.size(), frames * 2);
+
+        // Verify PLC (packet loss concealment) on empty packet
+        std::vector<int16_t> plc;
+        QVERIFY(dec.decodePacket({}, plc));
+        QCOMPARE(plc.size(), frames * 2);
+    }
+
+    void testIpv6EndpointParsingAndPriority() {
+        const auto eps = ReliableUdpChannel::parseEndpoints({
+            QStringLiteral("192.168.1.20:19528"),
+            QStringLiteral("[fe80::1]:19528"),
+            QStringLiteral("[2001:db8:abcd::42]:19528"),
+            QStringLiteral("127.0.0.1:19528"),
+            QStringLiteral("[2001:db8:abcd::42]:19528"), // duplicate
+            QStringLiteral("invalid-no-port"),
+        });
+        QCOMPARE(eps.size(), 4);
+        // Global unicast IPv6 (2000::/3) must be sorted FIRST!
+        QVERIFY(ReliableUdpChannel::isGlobalUnicastIpv6(eps[0].address));
+        QCOMPARE(eps[0].port, static_cast<uint16_t>(19528));
+        QCOMPARE(ReliableUdpChannel::formatEndpoint(QStringLiteral("2001:db8::1"), 19528),
+                 QStringLiteral("[2001:db8::1]:19528"));
+    }
+
+    void testSecureConnectionPriorityPreemption() {
+        QTcpServer srv;
+        QVERIFY(srv.listen(QHostAddress::LocalHost, 0));
+
+        auto* cliSock = new QTcpSocket();
+        cliSock->connectToHost(QHostAddress::LocalHost, srv.serverPort());
+        QVERIFY(srv.waitForNewConnection(3000));
+        QVERIFY(cliSock->waitForConnected(3000));
+        QTcpSocket* srvSock = srv.nextPendingConnection();
+        QVERIFY(srvSock != nullptr);
+
+        SecureConnection sender(cliSock, TransportKind::DirectTcp);
+        SecureConnection receiver(srvSock, TransportKind::DirectTcp);
+
+        const QByteArray key = crypto::randomBytes(32);
+        const QByteArray salt = crypto::randomBytes(4);
+        QVERIFY(sender.enableEncryption(key, salt, key, salt));
+        QVERIFY(receiver.enableEncryption(key, salt, key, salt));
+
+        QVector<MsgType> receivedOrder;
+        connect(&receiver, &SecureConnection::messageReceived, this,
+                [&receivedOrder](MsgType t, const QByteArray&) { receivedOrder.push_back(t); });
+
+        // Burst 4 x 64 KB Bulk chunks (> 64 KB backpressure threshold), then immediately send Critical MouseEvent
+        const QByteArray bulkPayload = crypto::randomBytes(64 * 1024);
+        for (int i = 0; i < 4; ++i) {
+            QVERIFY(sender.sendMessage(MsgType::FileTransferChunk, bulkPayload));
+        }
+        QVERIFY(sender.sendMessage(MsgType::MouseEvent, serializeMouseEvent({MouseAction::Move, 0.5, 0.5, 0})));
+
+        QTRY_COMPARE_WITH_TIMEOUT(receivedOrder.size(), 5, 5000);
+        const int mouseIdx = receivedOrder.indexOf(MsgType::MouseEvent);
+        QVERIFY2(mouseIdx >= 0 && mouseIdx < 4,
+                 qPrintable(QStringLiteral("Expected Critical MouseEvent to preempt queued Bulk chunks, got index %1").arg(mouseIdx)));
     }
 
     void testScreenCapture() {
@@ -294,6 +460,7 @@ private slots:
         client.connectToHost(QStringLiteral("127.0.0.1"), port, pwd, sc);
         QVERIFY(authSpy.wait(5000));
         QVERIFY(client.isAuthenticated());
+        QCOMPARE(client.remoteIdentityFingerprint(), cfg.hostIdentityFingerprint());
         QVERIFY(frameSpy.wait(5000));
         QVERIFY(frameSpy.count() >= 1);
 
@@ -347,6 +514,19 @@ private slots:
         QCOMPARE(dlVerify.readAll(), fileContent);
 
         client.disconnectFromHost();
+
+        // 5. Verify TOFU MITM detection rejects changed host identity fingerprint
+        {
+            cfg.trustHostFingerprint(cfg.deviceId(), QStringLiteral("00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF"));
+            RemoteClientSession mitmClient;
+            QSignalSpy mitmFailSpy(&mitmClient, &RemoteClientSession::authFailed);
+            mitmClient.connectToHost(QStringLiteral("127.0.0.1"), port, pwd, sc);
+            QVERIFY(mitmFailSpy.wait(4000));
+            QVERIFY(mitmFailSpy.at(0).at(0).toString().contains(QStringLiteral("指纹已变更")));
+            // Restore valid TOFU trust
+            cfg.clearTrustedHosts();
+        }
+
         server.stopListening();
     }
 
@@ -424,6 +604,8 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(recvAtB.size() == dataA2B.size() && recvAtA.size() == dataB2A.size(), 6000);
         QCOMPARE(recvAtB, dataA2B);
         QCOMPARE(recvAtA, dataB2A);
+        QVERIFY(peerA.cwnd() >= static_cast<uint32_t>(ReliableUdpChannel::kMinCwnd));
+        QVERIFY(peerA.estimatedRttMs() >= 0);
 
         peerA.closeChannel();
         peerB.closeChannel();
@@ -520,6 +702,62 @@ private slots:
         clientRendezvous.stop();
         hostRendezvous.stop();
         hostServer.stopListening();
+    }
+
+    void testLiveRustServiceTlsSignaling() {
+        const QString rustExe = QStringLiteral("E:/Tools/Nyan-Desk/Nyan-Desk-Service/target/release/nyan-desk-service.exe");
+        if (!QFile::exists(rustExe)) {
+            QSKIP("Nyan-Desk-Service release binary not found");
+        }
+
+        const uint16_t sigPort = 29628;
+        const uint16_t stun2Port = 29629;
+        const uint16_t relayPort = 29630;
+
+        QProcess serviceProc;
+        serviceProc.start(rustExe, {
+            QStringLiteral("--bind-addr"), QStringLiteral("127.0.0.1"),
+            QStringLiteral("--signal-port"), QString::number(sigPort),
+            QStringLiteral("--stun-primary-port"), QString::number(sigPort),
+            QStringLiteral("--stun-secondary-port"), QString::number(stun2Port),
+            QStringLiteral("--relay-port"), QString::number(relayPort),
+            QStringLiteral("--metrics-bind"), QStringLiteral("0"),
+            QStringLiteral("--tls-self-signed")
+        });
+        QVERIFY2(serviceProc.waitForStarted(3000), "Failed to launch TLS Rust nyan-desk-service.exe");
+        auto stopService = qScopeGuard([&serviceProc]() {
+            serviceProc.kill();
+            serviceProc.waitForFinished(2000);
+        });
+        QTest::qWait(350);
+
+        // 1. Connect via TLS (unpinned self-signed allowed) -> obtain server cert SHA-256 fingerprint
+        RendezvousClient tlsClient;
+        tlsClient.setDeviceIdOverride(QStringLiteral("777111222"));
+        tlsClient.configure(QStringLiteral("127.0.0.1"), sigPort, sigPort, stun2Port, relayPort, {}, true, {});
+        tlsClient.start();
+        QTRY_VERIFY_WITH_TIMEOUT(tlsClient.isRegistered(), 5000);
+        const QString serverFp = tlsClient.peerTlsFingerprint();
+        QVERIFY2(serverFp.size() > 40, qPrintable(QStringLiteral("Expected SHA-256 TLS cert fingerprint, got: %1").arg(serverFp)));
+        tlsClient.stop();
+
+        // 2. Connect with exact pinned SHA-256 fingerprint -> MUST succeed
+        RendezvousClient pinnedOk;
+        pinnedOk.setDeviceIdOverride(QStringLiteral("777333444"));
+        pinnedOk.configure(QStringLiteral("127.0.0.1"), sigPort, sigPort, stun2Port, relayPort, {}, true, serverFp);
+        pinnedOk.start();
+        QTRY_VERIFY_WITH_TIMEOUT(pinnedOk.isRegistered(), 5000);
+        pinnedOk.stop();
+
+        // 3. Connect with wrong pinned SHA-256 fingerprint -> MUST be rejected
+        RendezvousClient pinnedBad;
+        pinnedBad.setDeviceIdOverride(QStringLiteral("777555666"));
+        pinnedBad.configure(QStringLiteral("127.0.0.1"), sigPort, sigPort, stun2Port, relayPort, {}, true,
+                            QStringLiteral("00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00"));
+        pinnedBad.start();
+        QTest::qWait(800);
+        QVERIFY(!pinnedBad.isRegistered());
+        pinnedBad.stop();
     }
 };
 

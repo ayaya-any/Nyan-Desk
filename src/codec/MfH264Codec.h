@@ -18,6 +18,7 @@ public:
 
     bool configure(int width, int height, int fps, QualityPreset quality) override;
     bool encode(const CapturedFrame& frame, bool forceKeyFrame, EncodedVideoPacket& outPacket) override;
+    void setDynamicBitrateScale(float scale01) override;
     void reset() override;
     VideoCodecType codecType() const override { return VideoCodecType::H264; }
 

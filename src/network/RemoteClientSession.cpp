@@ -1,13 +1,12 @@
 #include "network/RemoteClientSession.h"
-#include "codec/AudioCodec.h"
 #include "core/AppSettings.h"
 #include "core/Logger.h"
 
 #include <QClipboard>
-#include <QDataStream>
 #include <QDateTime>
 #include <QGuiApplication>
 #include <QTcpSocket>
+#include <algorithm>
 
 namespace nyandesk {
 
@@ -39,7 +38,7 @@ void RemoteClientSession::attachConnection(SecureConnection* conn) {
     m_fileTransfer->setAllowIncomingOps(true);
 
     connect(m_conn, &SecureConnection::connected, this, [this]() {
-        emit statusTextChanged(QStringLiteral("已建立 %1 通道，正在进行 ECDH-P256 安全握手...").arg(m_conn->transportLabel()));
+        emit statusTextChanged(QStringLiteral("已建立 %1 通道，正在进行 ECDH/ECDSA-P256 安全握手...").arg(m_conn->transportLabel()));
     });
     connect(m_conn, &SecureConnection::messageReceived, this, &RemoteClientSession::onMessageReceived);
     connect(m_conn, &SecureConnection::disconnected, this, &RemoteClientSession::onDisconnected);
@@ -61,6 +60,7 @@ void RemoteClientSession::connectToHost(const QString& host,
     disconnectFromHost();
     m_manualDisconnect = false;
     m_authenticated = false;
+    m_remoteIdentityFingerprint.clear();
     m_host = host.trimmed();
     m_port = port;
     m_password = password;
@@ -69,7 +69,7 @@ void RemoteClientSession::connectToHost(const QString& host,
     auto* socket = new QTcpSocket();
     attachConnection(new SecureConnection(socket, TransportKind::DirectTcp, this));
 
-    emit statusTextChanged(QStringLiteral("正在直连 %1:%2 ...").arg(m_host).arg(m_port));
+    emit statusTextChanged(QStringLiteral("正在直连 %1 ...").arg(ReliableUdpChannel::formatEndpoint(m_host, m_port)));
     socket->connectToHost(m_host, m_port);
 }
 
@@ -81,6 +81,7 @@ void RemoteClientSession::connectViaRendezvous(RendezvousClient* rendezvous,
     disconnectFromHost();
     m_manualDisconnect = false;
     m_authenticated = false;
+    m_remoteIdentityFingerprint.clear();
     m_host = targetDeviceId.trimmed();
     m_port = 0;
     m_password = password;
@@ -116,7 +117,7 @@ void RemoteClientSession::connectViaRendezvous(RendezvousClient* rendezvous,
         }
         detachRendezvousSignals();
         attachConnection(new SecureConnection(ch, this));
-        emit statusTextChanged(QStringLiteral("P2P UDP 打洞成功！正在进行 ECDH-P256 安全握手..."));
+        emit statusTextChanged(QStringLiteral("P2P UDP 打洞成功！正在校验主机身份与安全握手..."));
     });
 
     connect(rendezvous, &RendezvousClient::outgoingRelayConnected, this, [this](const QString&, QTcpSocket* sock, const QString&) {
@@ -127,7 +128,7 @@ void RemoteClientSession::connectViaRendezvous(RendezvousClient* rendezvous,
         }
         detachRendezvousSignals();
         attachConnection(new SecureConnection(sock, TransportKind::RelayTcp, this));
-        emit statusTextChanged(QStringLiteral("已接入加密中继通道，正在进行 ECDH-P256 安全握手..."));
+        emit statusTextChanged(QStringLiteral("已接入加密中继通道，正在校验主机身份与安全握手..."));
     });
 
     emit statusTextChanged(QStringLiteral("正在通过中继服务查找设备 %1 ...").arg(m_host));
@@ -144,6 +145,7 @@ void RemoteClientSession::disconnectFromHost() {
         m_audioPlayer->stop();
         m_audioPlayer.reset();
     }
+    m_opusDecoder.reset();
     m_decoder.reset();
 
     if (m_conn) {
@@ -170,11 +172,45 @@ void RemoteClientSession::handleServerHello(const QByteArray& payload) {
         return;
     }
     if (srv.protocolVersion != kProtocolVersion) {
-        emit authFailed(QStringLiteral("远端协议版本不匹配"));
+        emit authFailed(QStringLiteral("远端协议版本不匹配 (本地 NyanWire v%1, 远端 v%2)")
+                            .arg(kProtocolVersion)
+                            .arg(srv.protocolVersion));
         disconnectFromHost();
         return;
     }
 
+    // 1. Verify Host long-term ECDSA-P256 identity signature over ephemeral ECDH pubkey + nonce + deviceId
+    if (srv.identityPubKey.size() != 64 || srv.identitySignature.size() != 64) {
+        emit authFailed(QStringLiteral("远端未提供有效的 ECDSA-P256 主机身份签名"));
+        disconnectFromHost();
+        return;
+    }
+    const QByteArray challengeHash = crypto::buildIdentityChallengeHash(
+        srv.serverEcdhPubKey, srv.serverNonce, srv.deviceId);
+    if (!crypto::verifyEcdsaP256Signature(srv.identityPubKey, challengeHash, srv.identitySignature)) {
+        NYAN_LOG_ERROR("Client", QStringLiteral("Host ECDSA-P256 identity signature verification FAILED for %1").arg(srv.deviceId));
+        emit authFailed(QStringLiteral("远端主机身份签名校验失败，疑似中间人攻击 (MITM)！"));
+        disconnectFromHost();
+        return;
+    }
+
+    // 2. Enforce TOFU (Trust On First Use) fingerprint pinning per remote deviceId
+    const QString fp = crypto::formatSha256Fingerprint(srv.identityPubKey);
+    const QString trustKey = srv.deviceId.isEmpty() ? m_host : srv.deviceId;
+    const QString trustedFp = AppSettings::instance().trustedHostFingerprint(trustKey);
+    if (!trustedFp.isEmpty() && trustedFp != fp) {
+        NYAN_LOG_ERROR("Client", QStringLiteral("TOFU fingerprint mismatch for %1! expected=%2 got=%3")
+                                     .arg(trustKey, trustedFp, fp));
+        emit authFailed(QStringLiteral("警告：主机 %1 的长期身份指纹已变更，疑似中间人攻击！\n已信任: %2\n当前: %3\n（若目标主机已重装，请在设置中清除受信任主机指纹后重试）")
+                            .arg(trustKey, trustedFp.left(23), fp.left(23)));
+        disconnectFromHost();
+        return;
+    }
+    if (trustedFp.isEmpty()) {
+        AppSettings::instance().trustHostFingerprint(trustKey, fp);
+        NYAN_LOG_INFO("Client", QStringLiteral("TOFU pinned host %1 fingerprint %2").arg(trustKey, fp.left(23)));
+    }
+    m_remoteIdentityFingerprint = fp;
     m_remoteHostName = srv.hostName;
     m_remoteDeviceId = srv.deviceId;
 
@@ -201,15 +237,17 @@ void RemoteClientSession::handleServerHello(const QByteArray& payload) {
     cli.clientEcdhPubKey = m_ecdh.publicKey();
     cli.clientNonce = clientNonce;
 
-    const QByteArray tempDigest = crypto::sha256(m_password.toUtf8());
+    // PBKDF2-HMAC-SHA256 (10,000 iterations) proof for temporary password
+    const QByteArray tempDigest = crypto::hashTempPassword(m_password, srv.deviceId);
     cli.tempPasswordProof = crypto::computeAuthProof(m_pendingKeys.authKey, tempDigest, srv.serverNonce, clientNonce);
 
+    // PBKDF2-HMAC-SHA256 (10,000 iterations) proof for unattended password
     if (srv.hasUnattendedPassword && !srv.unattendedSalt.isEmpty()) {
         const QByteArray unattDigest = crypto::hashPassword(m_password, srv.unattendedSalt);
         cli.unattendedProof = crypto::computeAuthProof(m_pendingKeys.authKey, unattDigest, srv.serverNonce, clientNonce);
     }
 
-    emit statusTextChanged(QStringLiteral("正在验证身份凭据..."));
+    emit statusTextChanged(QStringLiteral("主机身份已验证 (TOFU)，正在校验访问凭据..."));
     m_conn->sendMessage(MsgType::ClientHello, serializeClientHello(cli));
 }
 
@@ -278,12 +316,28 @@ void RemoteClientSession::handleAudioFrame(const QByteArray& payload) {
     AudioFrameMsg af;
     if (!deserializeAudioFrame(payload, af)) return;
 
-    if (af.codec == 1) {
+    if (af.codec == static_cast<uint8_t>(AudioCodecType::Opus)) {
+        if (!m_opusDecoder) {
+            auto dec = std::make_unique<OpusStereoCodec>();
+            if (dec->initDecoder()) {
+                m_opusDecoder = std::move(dec);
+            }
+        }
+        if (m_opusDecoder) {
+            std::vector<int16_t> pcm;
+            if (m_opusDecoder->decodePacket(af.payload, pcm) && !pcm.empty()) {
+                m_lastAudioCodecName = QStringLiteral("Opus");
+                m_audioPlayer->pushSamples(pcm.data(), pcm.size() / 2);
+            }
+        }
+    } else if (af.codec == static_cast<uint8_t>(AudioCodecType::ImaAdpcm)) {
         std::vector<int16_t> pcm;
         if (ImaAdpcmStereoCodec::decode(af.payload, pcm) && !pcm.empty()) {
+            m_lastAudioCodecName = QStringLiteral("ADPCM");
             m_audioPlayer->pushSamples(pcm.data(), pcm.size() / 2);
         }
-    } else if (af.codec == 0 && af.payload.size() >= 4) {
+    } else if (af.codec == static_cast<uint8_t>(AudioCodecType::PcmS16) && af.payload.size() >= 4) {
+        m_lastAudioCodecName = QStringLiteral("PCM");
         const auto* samples = reinterpret_cast<const int16_t*>(af.payload.constData());
         m_audioPlayer->pushSamples(samples, static_cast<size_t>(af.payload.size()) / 4);
     }
@@ -301,13 +355,10 @@ void RemoteClientSession::onMessageReceived(MsgType type, const QByteArray& payl
 
     switch (type) {
         case MsgType::Pong: {
-            QDataStream ds(payload);
-            ds.setVersion(QDataStream::Qt_6_0);
-            ds.setByteOrder(QDataStream::BigEndian);
-            qint64 sentMs = 0;
-            ds >> sentMs;
-            if (ds.status() == QDataStream::Ok) {
-                m_lastRttMs = static_cast<int>(std::max<qint64>(0, QDateTime::currentMSecsSinceEpoch() - sentMs));
+            int64_t sentMs = 0;
+            uint32_t echoedRtt = 0;
+            if (deserializePingPayload(payload, sentMs, echoedRtt)) {
+                m_lastRttMs = static_cast<int>(std::max<int64_t>(0, QDateTime::currentMSecsSinceEpoch() - sentMs));
             }
             break;
         }
@@ -382,12 +433,10 @@ void RemoteClientSession::onSocketError(const QString& error) {
 
 void RemoteClientSession::onPingTimer() {
     if (!m_authenticated || !m_conn) return;
-    QByteArray buf;
-    QDataStream ds(&buf, QIODevice::WriteOnly);
-    ds.setVersion(QDataStream::Qt_6_0);
-    ds.setByteOrder(QDataStream::BigEndian);
-    ds << QDateTime::currentMSecsSinceEpoch();
-    m_conn->sendMessage(MsgType::Ping, buf);
+    const QByteArray payload = serializePingPayload(
+        QDateTime::currentMSecsSinceEpoch(),
+        static_cast<uint32_t>(std::max(0, m_lastRttMs)));
+    m_conn->sendMessage(MsgType::Ping, payload);
 }
 
 void RemoteClientSession::onStatsTimer() {
@@ -401,7 +450,9 @@ void RemoteClientSession::onStatsTimer() {
     st.fps = static_cast<double>(m_framesThisSecond);
     st.mbps = (static_cast<double>(deltaBytes) * 8.0) / 1'000'000.0;
     st.codecName = m_lastCodecName.isEmpty() ? QStringLiteral("准备中") : m_lastCodecName;
+    st.audioCodecName = m_lastAudioCodecName;
     st.transportLabel = m_conn ? m_conn->transportLabel() : QStringLiteral("TCP");
+    st.hostFingerprint = m_remoteIdentityFingerprint;
     st.videoWidth = m_lastVideoW;
     st.videoHeight = m_lastVideoH;
     m_framesThisSecond = 0;
@@ -445,12 +496,7 @@ void RemoteClientSession::updateConfig(const SessionConfigMsg& cfg) {
 void RemoteClientSession::switchMonitor(int monitorIndex) {
     if (!m_authenticated || !m_conn) return;
     m_activeMonitor = monitorIndex;
-    QByteArray buf;
-    QDataStream ds(&buf, QIODevice::WriteOnly);
-    ds.setVersion(QDataStream::Qt_6_0);
-    ds.setByteOrder(QDataStream::BigEndian);
-    ds << static_cast<int32_t>(monitorIndex);
-    m_conn->sendMessage(MsgType::SwitchMonitor, buf);
+    m_conn->sendMessage(MsgType::SwitchMonitor, serializeSwitchMonitor(monitorIndex));
 }
 
 void RemoteClientSession::requestKeyframe() {

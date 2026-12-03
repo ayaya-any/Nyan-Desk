@@ -1,8 +1,10 @@
 #pragma once
 
+#include "core/Crypto.h"
 #include "core/Protocol.h"
 
 #include <QDateTime>
+#include <QMap>
 #include <QObject>
 #include <QString>
 #include <QVector>
@@ -45,10 +47,18 @@ public:
     void load();
     void save();
 
-    // Device identity
+    // Device identity & ECDSA-P256 long-term signing key (anti-MITM TOFU)
     QString deviceId() const { return m_deviceId; }
     QString formattedDeviceId() const;
     QString hostName() const;
+    QByteArray hostIdentityPublicKey() const { return m_identityKey.publicKey(); }
+    QString hostIdentityFingerprint() const { return m_identityKey.fingerprint(); }
+    QByteArray signHostIdentityChallenge(const QByteArray& hash32) const { return m_identityKey.signHash(hash32); }
+
+    // TOFU trusted host identity fingerprints (deviceId -> SHA-256 fingerprint)
+    QString trustedHostFingerprint(const QString& remoteDeviceId) const;
+    void trustHostFingerprint(const QString& remoteDeviceId, const QString& fingerprint);
+    void clearTrustedHosts();
 
     // Host listening & security
     bool hostEnabled() const { return m_hostEnabled; }
@@ -95,6 +105,9 @@ public:
     bool audioEnabled() const { return m_audioEnabled; }
     void setAudioEnabled(bool enabled);
 
+    AudioCodecType preferredAudioCodec() const { return m_preferredAudioCodec; }
+    void setPreferredAudioCodec(AudioCodecType codec);
+
     bool clipboardSyncEnabled() const { return m_clipboardSyncEnabled; }
     void setClipboardSyncEnabled(bool enabled);
 
@@ -119,6 +132,12 @@ public:
 
     QString serviceAccessKey() const { return m_serviceAccessKey; }
     void setServiceAccessKey(const QString& key);
+
+    bool serviceUseTls() const { return m_serviceUseTls; }
+    void setServiceUseTls(bool enabled);
+
+    QString serviceCertFingerprint() const { return m_serviceCertFingerprint; }
+    void setServiceCertFingerprint(const QString& fp);
 
     bool preferP2pPunch() const { return m_preferP2pPunch; }
     void setPreferP2pPunch(bool prefer);
@@ -159,6 +178,7 @@ private:
     QualityPreset m_defaultQuality = QualityPreset::Balanced;
     uint8_t m_targetFps = 30;
     bool m_audioEnabled = true;
+    AudioCodecType m_preferredAudioCodec = AudioCodecType::Opus;
     bool m_clipboardSyncEnabled = true;
     bool m_lanDiscoveryEnabled = true;
 
@@ -168,8 +188,12 @@ private:
     uint16_t m_serviceStunSecondaryPort = 19529;
     uint16_t m_serviceRelayPort = 19530;
     QString m_serviceAccessKey;
+    bool m_serviceUseTls = false;
+    QString m_serviceCertFingerprint;
     bool m_preferP2pPunch = true;
 
+    crypto::EcdsaIdentityKeyPair m_identityKey;
+    QMap<QString, QString> m_trustedHosts;
     QVector<ConnectionRecord> m_connections;
 };
 

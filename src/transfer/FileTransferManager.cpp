@@ -90,26 +90,16 @@ FileListResponseMsg FileTransferManager::listLocalDirectory(const QString& path,
 
 uint32_t FileTransferManager::requestRemoteList(const QString& remotePath) {
     const uint32_t reqId = m_nextRequestId++;
-    QByteArray buf;
-    QDataStream ds(&buf, QIODevice::WriteOnly);
-    ds.setVersion(QDataStream::Qt_6_0);
-    ds.setByteOrder(QDataStream::BigEndian);
-    ds << reqId << remotePath;
     if (m_send) {
-        m_send(MsgType::FileListRequest, buf);
+        m_send(MsgType::FileListRequest, serializeFileListRequest(reqId, remotePath));
     }
     return reqId;
 }
 
 uint32_t FileTransferManager::requestRemoteMkdir(const QString& parentPath, const QString& folderName) {
     const uint32_t reqId = m_nextRequestId++;
-    QByteArray buf;
-    QDataStream ds(&buf, QIODevice::WriteOnly);
-    ds.setVersion(QDataStream::Qt_6_0);
-    ds.setByteOrder(QDataStream::BigEndian);
-    ds << reqId << parentPath << folderName;
     if (m_send) {
-        m_send(MsgType::FileMkdirRequest, buf);
+        m_send(MsgType::FileMkdirRequest, serializeFileMkdirRequest(reqId, parentPath, folderName));
     }
     return reqId;
 }
@@ -242,14 +232,10 @@ void FileTransferManager::handleMessage(MsgType type, const QByteArray& payload)
             handleFileMkdirRequest(payload);
             break;
         case MsgType::FileMkdirResponse: {
-            QDataStream ds(payload);
-            ds.setVersion(QDataStream::Qt_6_0);
-            ds.setByteOrder(QDataStream::BigEndian);
             uint32_t reqId = 0;
             bool ok = false;
             QString err;
-            ds >> reqId >> ok >> err;
-            if (ds.status() == QDataStream::Ok) {
+            if (deserializeFileMkdirResponse(payload, reqId, ok, err)) {
                 emit remoteMkdirResult(reqId, ok, err);
             }
             break;
@@ -275,13 +261,9 @@ void FileTransferManager::handleMessage(MsgType type, const QByteArray& payload)
 }
 
 void FileTransferManager::handleFileListRequest(const QByteArray& payload) {
-    QDataStream ds(payload);
-    ds.setVersion(QDataStream::Qt_6_0);
-    ds.setByteOrder(QDataStream::BigEndian);
     uint32_t reqId = 0;
     QString path;
-    ds >> reqId >> path;
-    if (ds.status() != QDataStream::Ok) return;
+    if (!deserializeFileListRequest(payload, reqId, path)) return;
 
     FileListResponseMsg resp;
     if (!m_allowIncomingOps) {
@@ -298,13 +280,9 @@ void FileTransferManager::handleFileListRequest(const QByteArray& payload) {
 }
 
 void FileTransferManager::handleFileMkdirRequest(const QByteArray& payload) {
-    QDataStream ds(payload);
-    ds.setVersion(QDataStream::Qt_6_0);
-    ds.setByteOrder(QDataStream::BigEndian);
     uint32_t reqId = 0;
     QString parentPath, folderName;
-    ds >> reqId >> parentPath >> folderName;
-    if (ds.status() != QDataStream::Ok) return;
+    if (!deserializeFileMkdirRequest(payload, reqId, parentPath, folderName)) return;
 
     bool ok = false;
     QString err;
@@ -320,13 +298,8 @@ void FileTransferManager::handleFileMkdirRequest(const QByteArray& payload) {
         }
     }
 
-    QByteArray out;
-    QDataStream outDs(&out, QIODevice::WriteOnly);
-    outDs.setVersion(QDataStream::Qt_6_0);
-    outDs.setByteOrder(QDataStream::BigEndian);
-    outDs << reqId << ok << err;
     if (m_send) {
-        m_send(MsgType::FileMkdirResponse, out);
+        m_send(MsgType::FileMkdirResponse, serializeFileMkdirResponse(reqId, ok, err));
     }
 }
 

@@ -2,6 +2,7 @@
 
 #include "audio/WasapiCapture.h"
 #include "capture/ScreenCapture.h"
+#include "codec/AudioCodec.h"
 #include "codec/VideoCodec.h"
 #include "core/Crypto.h"
 #include "core/Protocol.h"
@@ -97,8 +98,13 @@ private:
     VideoCodecType m_activeCodec = VideoCodecType::TileDelta;
 
     std::atomic<bool> m_streaming{false};
+    std::atomic<int> m_clientRttMs{0};
+    std::atomic<float> m_abrScale{1.0f};
     std::thread m_videoThread;
+
+    std::mutex m_audioMutex;
     std::unique_ptr<WasapiCapture> m_audioCapture;
+    std::unique_ptr<OpusStereoCodec> m_opusEncoder;
     std::atomic<uint64_t> m_audioSeq{0};
 };
 

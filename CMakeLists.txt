@@ -1,9 +1,9 @@
 cmake_minimum_required(VERSION 3.24)
 
 project(NyanDesk
-    VERSION 1.0.0
+    VERSION 1.2.0
     DESCRIPTION "Windows Remote Desktop Control Software (C++20 + Qt6 + Fluent Design)"
-    LANGUAGES CXX
+    LANGUAGES C CXX
 )
 
 set(CMAKE_CXX_STANDARD 20)
@@ -25,8 +25,21 @@ endif()
 
 find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Network Test)
 
+# Build bundled libopus 1.5.2 statically (48 kHz Stereo @ 48 kbps + In-Band FEC)
+set(OPUS_BUILD_SHARED_LIBRARY OFF CACHE BOOL "" FORCE)
+set(OPUS_BUILD_TESTING OFF CACHE BOOL "" FORCE)
+set(OPUS_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
+set(OPUS_INSTALL_PKG_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
+set(OPUS_INSTALL_CMAKE_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
+add_subdirectory(third_party/opus EXCLUDE_FROM_ALL)
+
 if(MSVC)
-    add_compile_options(/utf-8 /W3 /permissive- /Zc:__cplusplus)
+    add_compile_options(
+        /utf-8
+        $<$<COMPILE_LANGUAGE:CXX>:/W3>
+        $<$<COMPILE_LANGUAGE:CXX>:/permissive->
+        $<$<COMPILE_LANGUAGE:CXX>:/Zc:__cplusplus>
+    )
     add_compile_definitions(
         UNICODE
         _UNICODE
@@ -40,6 +53,7 @@ endif()
 set(NYANDESK_CORE_SOURCES
     src/core/Logger.h
     src/core/Logger.cpp
+    src/core/WireCodec.h
     src/core/Protocol.h
     src/core/Protocol.cpp
     src/core/Crypto.h
@@ -94,6 +108,7 @@ target_link_libraries(nyandesk_core PUBLIC
     Qt6::Core
     Qt6::Gui
     Qt6::Network
+    opus
     d3d11
     dxgi
     gdi32

@@ -291,6 +291,10 @@ void RemoteSessionWindow::onAuthenticated(const QString& remoteHostName, const Q
     setWindowTitle(QStringLiteral("Nyan-Desk · %1 (%2 · %3)")
                        .arg(remoteHostName, endpointDesc, m_session->transportLabel()));
     m_peerLabel->setText(remoteHostName);
+    if (!m_session->remoteIdentityFingerprint().isEmpty()) {
+        m_peerLabel->setToolTip(QStringLiteral("已通过 ECDSA-P256 TOFU 校验\n主机指纹: %1")
+                                    .arg(m_session->remoteIdentityFingerprint()));
+    }
     onMonitorsChanged(monitors, m_session->activeMonitor());
 
     const auto perms = m_session->permissions();
@@ -405,6 +409,22 @@ void RemoteSessionWindow::openQualityMenu() {
     audioAct->setChecked(cfg.audioEnabled);
     connect(audioAct, &QAction::toggled, this, [this, cfg](bool on) mutable {
         cfg.audioEnabled = on;
+        m_session->updateConfig(cfg);
+    });
+
+    auto* audioCodecMenu = menu.addMenu(QStringLiteral("音频编码"));
+    auto* actOpus = audioCodecMenu->addAction(QStringLiteral("Opus 48 kbps (抗丢包推荐)"));
+    auto* actAdpcm = audioCodecMenu->addAction(QStringLiteral("IMA-ADPCM 384 kbps (兼容)"));
+    actOpus->setCheckable(true);
+    actAdpcm->setCheckable(true);
+    actOpus->setChecked(cfg.preferredAudioCodec == AudioCodecType::Opus);
+    actAdpcm->setChecked(cfg.preferredAudioCodec == AudioCodecType::ImaAdpcm);
+    connect(actOpus, &QAction::triggered, this, [this, cfg]() mutable {
+        cfg.preferredAudioCodec = AudioCodecType::Opus;
+        m_session->updateConfig(cfg);
+    });
+    connect(actAdpcm, &QAction::triggered, this, [this, cfg]() mutable {
+        cfg.preferredAudioCodec = AudioCodecType::ImaAdpcm;
         m_session->updateConfig(cfg);
     });
 

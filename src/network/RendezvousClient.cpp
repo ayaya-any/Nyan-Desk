@@ -8,7 +8,10 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QSslCertificate>
+#include <QSslConfiguration>
 #include <QtEndian>
+#include <algorithm>
 #include <cstring>
 
 namespace nyandesk {
@@ -24,18 +27,33 @@ QString natTypeToWire(NatType t) {
     }
 }
 
+QString normalizeFingerprint(const QString& fp) {
+    QString cleaned;
+    cleaned.reserve(fp.size());
+    for (const QChar c : fp.trimmed().toUpper()) {
+        if ((c >= QLatin1Char('0') && c <= QLatin1Char('9')) ||
+            (c >= QLatin1Char('A') && c <= QLatin1Char('F')) ||
+            c == QLatin1Char(':')) {
+            cleaned.append(c);
+        }
+    }
+    return cleaned;
+}
+
 } // namespace
 
 RendezvousClient::RendezvousClient(QObject* parent) : QObject(parent) {
     m_statusText = QStringLiteral("未启用中继服务");
 
-    m_signalSocket = new QTcpSocket(this);
+    m_signalSocket = new QSslSocket(this);
     m_signalSocket->setSocketOption(QAbstractSocket::LowDelayOption, 1);
     m_signalSocket->setSocketOption(QAbstractSocket::KeepAliveOption, 1);
-    connect(m_signalSocket, &QTcpSocket::connected, this, &RendezvousClient::onSignalConnected);
-    connect(m_signalSocket, &QTcpSocket::readyRead, this, &RendezvousClient::onSignalReadyRead);
-    connect(m_signalSocket, &QTcpSocket::disconnected, this, &RendezvousClient::onSignalDisconnected);
-    connect(m_signalSocket, &QTcpSocket::errorOccurred, this, &RendezvousClient::onSignalError);
+    connect(m_signalSocket, &QSslSocket::connected, this, &RendezvousClient::onSignalConnected);
+    connect(m_signalSocket, &QSslSocket::encrypted, this, &RendezvousClient::onSignalEncrypted);
+    connect(m_signalSocket, &QSslSocket::sslErrors, this, &RendezvousClient::onSignalSslErrors);
+    connect(m_signalSocket, &QSslSocket::readyRead, this, &RendezvousClient::onSignalReadyRead);
+    connect(m_signalSocket, &QSslSocket::disconnected, this, &RendezvousClient::onSignalDisconnected);
+    connect(m_signalSocket, &QSslSocket::errorOccurred, this, &RendezvousClient::onSignalError);
 
     m_reconnectTimer = new QTimer(this);
     m_reconnectTimer->setInterval(5000);
@@ -56,13 +74,18 @@ void RendezvousClient::configure(const QString& serverHost,
                                  uint16_t stunPrimaryPort,
                                  uint16_t stunSecondaryPort,
                                  uint16_t relayPort,
-                                 const QString& accessKey) {
+                                 const QString& accessKey,
+                                 bool useTls,
+                                 const QString& certFingerprint) {
     m_serverHost = serverHost.trimmed();
     m_signalPort = signalPort;
     m_stunPrimaryPort = stunPrimaryPort;
     m_stunSecondaryPort = stunSecondaryPort;
     m_relayPort = relayPort;
     m_accessKey = accessKey;
+    m_useTls = useTls;
+    m_certFingerprint = normalizeFingerprint(certFingerprint);
+    m_peerTlsFingerprint.clear();
     m_resolvedServerIp = QHostAddress();
 }
 
@@ -95,6 +118,18 @@ QString RendezvousClient::natTypeLabel() const {
     }
 }
 
+void RendezvousClient::connectSignalSocket() {
+    if (!m_signalSocket || m_serverHost.isEmpty()) return;
+    if (m_useTls) {
+        QSslConfiguration sslCfg = QSslConfiguration::defaultConfiguration();
+        sslCfg.setProtocol(QSsl::TlsV1_2OrLater);
+        m_signalSocket->setSslConfiguration(sslCfg);
+        m_signalSocket->connectToHostEncrypted(m_serverHost, m_signalPort);
+    } else {
+        m_signalSocket->connectToHost(m_serverHost, m_signalPort);
+    }
+}
+
 void RendezvousClient::start() {
     stop();
     if (m_serverHost.isEmpty()) {
@@ -105,10 +140,13 @@ void RendezvousClient::start() {
 
     m_running = true;
     ensureWarmUdpSocket();
-    m_statusText = QStringLiteral("正在连接服务 %1:%2 ...").arg(m_serverHost).arg(m_signalPort);
+    m_statusText = QStringLiteral("正在%1连接服务 %2:%3 ...")
+                       .arg(m_useTls ? QStringLiteral(" TLS ") : QStringLiteral(" "))
+                       .arg(m_serverHost)
+                       .arg(m_signalPort);
     emit registrationChanged(false, m_statusText, m_natType);
 
-    m_signalSocket->connectToHost(m_serverHost, m_signalPort);
+    connectSignalSocket();
     m_reconnectTimer->start();
 }
 
@@ -138,6 +176,7 @@ void RendezvousClient::stop() {
     m_publicUdpAddr.clear();
     m_primaryMappedAddr.clear();
     m_secondaryMappedAddr.clear();
+    m_peerTlsFingerprint.clear();
     m_natType = NatType::Unknown;
     m_statusText = QStringLiteral("未连接中继服务");
     emit registrationChanged(false, m_statusText, m_natType);
@@ -151,7 +190,10 @@ void RendezvousClient::ensureWarmUdpSocket() {
         m_warmUdp->deleteLater();
     }
     m_warmUdp = new QUdpSocket(this);
-    m_warmUdp->bind(QHostAddress::AnyIPv4, 0);
+    // Prefer dual-stack IPv6+IPv4 bind so a single warm UDP port punches both IPv6 & IPv4 candidates
+    if (!m_warmUdp->bind(QHostAddress::Any, 0)) {
+        m_warmUdp->bind(QHostAddress::AnyIPv4, 0);
+    }
     connect(m_warmUdp, &QUdpSocket::readyRead, this, &RendezvousClient::onStunReadyRead);
     m_primaryMappedAddr.clear();
     m_secondaryMappedAddr.clear();
@@ -165,7 +207,6 @@ QUdpSocket* RendezvousClient::takeWarmUdpSocket() {
         taken->disconnect(this);
         taken->setParent(nullptr);
     }
-    // Immediately allocate and probe a fresh warm UDP socket for future sessions
     ensureWarmUdpSocket();
     probeStun();
     return taken;
@@ -187,7 +228,8 @@ void RendezvousClient::probeStun() {
             } else {
                 const QHostInfo hi = QHostInfo::fromName(m_serverHost);
                 for (const auto& a : hi.addresses()) {
-                    if (a.protocol() == QAbstractSocket::IPv4Protocol) {
+                    if (a.protocol() == QAbstractSocket::IPv4Protocol ||
+                        ReliableUdpChannel::isGlobalUnicastIpv6(a)) {
                         m_resolvedServerIp = a;
                         break;
                     }
@@ -235,7 +277,7 @@ void RendezvousClient::onStunReadyRead() {
         const int pubPort = obj.value(QStringLiteral("public_port")).toInt();
         if (pubIp.isEmpty() || pubPort <= 0) continue;
 
-        const QString mapped = QStringLiteral("%1:%2").arg(pubIp).arg(pubPort);
+        const QString mapped = ReliableUdpChannel::formatEndpoint(pubIp, static_cast<uint16_t>(pubPort));
         if (txId == m_stunTxPrimary) {
             m_primaryMappedAddr = mapped;
             m_publicUdpAddr = mapped;
@@ -251,7 +293,9 @@ void RendezvousClient::onStunReadyRead() {
         }
 
         if (m_registered && (m_natType != prevNat)) {
-            m_statusText = QStringLiteral("已上线 · %1").arg(natTypeLabel());
+            m_statusText = QStringLiteral("已上线%1 · %2")
+                               .arg(m_useTls ? QStringLiteral(" (TLS)") : QString{})
+                               .arg(natTypeLabel());
             emit registrationChanged(true, m_statusText, m_natType);
             sendHeartbeatNow();
         }
@@ -260,6 +304,9 @@ void RendezvousClient::onStunReadyRead() {
 
 void RendezvousClient::sendSignalJson(const QJsonObject& obj) {
     if (!m_signalSocket || m_signalSocket->state() != QAbstractSocket::ConnectedState) {
+        return;
+    }
+    if (m_useTls && !m_signalSocket->isEncrypted()) {
         return;
     }
     const QByteArray body = QJsonDocument(obj).toJson(QJsonDocument::Compact);
@@ -271,13 +318,86 @@ void RendezvousClient::sendSignalJson(const QJsonObject& obj) {
 }
 
 void RendezvousClient::onSignalConnected() {
-    NYAN_LOG_INFO("Rendezvous", QStringLiteral("Connected to Nyan-Desk-Service %1:%2").arg(m_serverHost).arg(m_signalPort));
+    if (m_useTls) {
+        // Wait for TLS handshake completion (onSignalEncrypted) before transmitting signaling JSON
+        return;
+    }
+    NYAN_LOG_INFO("Rendezvous", QStringLiteral("Connected to Nyan-Desk-Service %1:%2 (plaintext)")
+                                    .arg(m_serverHost)
+                                    .arg(m_signalPort));
+    sendRegistration();
+}
+
+void RendezvousClient::onSignalSslErrors(const QList<QSslError>& errors) {
+    const QSslCertificate cert = m_signalSocket->peerCertificate();
+    const QString peerFp = cert.isNull() ? QString{} : crypto::formatSha256Fingerprint(cert.toDer());
+    m_peerTlsFingerprint = peerFp;
+
+    if (!m_certFingerprint.isEmpty()) {
+        if (!peerFp.isEmpty() && peerFp.compare(m_certFingerprint, Qt::CaseInsensitive) == 0) {
+            NYAN_LOG_INFO("Rendezvous", QStringLiteral("TLS peer certificate matched pinned SHA-256 fingerprint"));
+            m_signalSocket->ignoreSslErrors(errors);
+            return;
+        }
+        NYAN_LOG_ERROR("Rendezvous", QStringLiteral("TLS certificate fingerprint mismatch! expected=%1 got=%2")
+                                         .arg(m_certFingerprint, peerFp));
+        m_statusText = QStringLiteral("TLS 证书指纹不匹配（已拒绝连接）");
+        m_signalSocket->abort();
+        emit registrationChanged(false, m_statusText, m_natType);
+        return;
+    }
+
+    // No explicit pin configured: allow self-signed / IP-address private certs while logging fingerprint
+    bool onlySelfSignedOrHost = !errors.isEmpty();
+    for (const QSslError& e : errors) {
+        switch (e.error()) {
+            case QSslError::SelfSignedCertificate:
+            case QSslError::SelfSignedCertificateInChain:
+            case QSslError::CertificateUntrusted:
+            case QSslError::UnableToGetLocalIssuerCertificate:
+            case QSslError::UnableToVerifyFirstCertificate:
+            case QSslError::HostNameMismatch:
+                break;
+            default:
+                onlySelfSignedOrHost = false;
+                break;
+        }
+    }
+    if (onlySelfSignedOrHost) {
+        NYAN_LOG_WARN("Rendezvous", QStringLiteral("Accepting unpinned self-signed TLS signaling cert (SHA-256=%1)").arg(peerFp));
+        m_signalSocket->ignoreSslErrors(errors);
+    }
+}
+
+void RendezvousClient::onSignalEncrypted() {
+    const QSslCertificate cert = m_signalSocket->peerCertificate();
+    const QString peerFp = cert.isNull() ? QString{} : crypto::formatSha256Fingerprint(cert.toDer());
+    m_peerTlsFingerprint = peerFp;
+
+    // Enforce strict pin even if the cert was signed by a system CA
+    if (!m_certFingerprint.isEmpty() && peerFp.compare(m_certFingerprint, Qt::CaseInsensitive) != 0) {
+        NYAN_LOG_ERROR("Rendezvous", QStringLiteral("TLS pinned fingerprint mismatch after handshake! expected=%1 got=%2")
+                                         .arg(m_certFingerprint, peerFp));
+        m_statusText = QStringLiteral("TLS 证书指纹校验失败");
+        m_signalSocket->abort();
+        emit registrationChanged(false, m_statusText, m_natType);
+        return;
+    }
+
+    NYAN_LOG_INFO("Rendezvous", QStringLiteral("Connected to Nyan-Desk-Service %1:%2 (TLS encrypted, SHA-256=%3)")
+                                    .arg(m_serverHost)
+                                    .arg(m_signalPort)
+                                    .arg(peerFp.left(23)));
+    sendRegistration();
+}
+
+void RendezvousClient::sendRegistration() {
     m_signalRecvBuf.clear();
     probeStun();
 
     auto& cfg = AppSettings::instance();
     QJsonArray ips;
-    for (const QString& ip : LanDiscovery::localIpv4Addresses()) {
+    for (const QString& ip : LanDiscovery::localIpAddresses()) {
         ips.append(ip);
     }
 
@@ -339,9 +459,10 @@ void RendezvousClient::handleServerSignal(const QJsonObject& obj) {
 
             probeStun();
             m_heartbeatTimer->start();
-            m_statusText = QStringLiteral("已上线 · %1").arg(natTypeLabel());
+            m_statusText = QStringLiteral("已上线%1 · %2")
+                               .arg(m_useTls ? QStringLiteral(" (TLS)") : QString{})
+                               .arg(natTypeLabel());
             emit registrationChanged(true, m_statusText, m_natType);
-            // Send quick heartbeat after STUN probe settles
             QTimer::singleShot(450, this, &RendezvousClient::sendHeartbeatNow);
         } else {
             m_registered = false;
@@ -372,7 +493,7 @@ void RendezvousClient::handleServerSignal(const QJsonObject& obj) {
         }
 
         if (!isHost) {
-            emit outgoingStatusUpdate(QStringLiteral("正在尝试 P2P UDP NAT 打洞直连..."));
+            emit outgoingStatusUpdate(QStringLiteral("正在尝试 IPv6/IPv4 P2P UDP NAT 打洞直连..."));
         }
         startPunchSession(token, isHost, peerPub, localUdps, timeoutMs);
         return;
@@ -384,7 +505,6 @@ void RendezvousClient::handleServerSignal(const QJsonObject& obj) {
         const uint16_t rPort = static_cast<uint16_t>(obj.value(QStringLiteral("relay_port")).toInt(m_relayPort));
         const QString reason = obj.value(QStringLiteral("reason")).toString();
 
-        // Cancel any still-running punch attempt for this token
         if (auto* ch = m_pendingPunches.take(token)) {
             ch->disconnect(this);
             ch->closeChannel();
@@ -404,13 +524,13 @@ void RendezvousClient::startPunchSession(const QString& sessionToken,
                                          const QStringList& peerLocalUdps,
                                          int timeoutMs) {
     QStringList allAddrs;
-    if (!peerPublicUdp.isEmpty()) allAddrs.push_back(peerPublicUdp);
     for (const QString& a : peerLocalUdps) {
         if (!a.isEmpty()) allAddrs.push_back(a);
     }
+    if (!peerPublicUdp.isEmpty()) allAddrs.push_back(peerPublicUdp);
+    // parseEndpoints automatically sorts Global IPv6 candidates FIRST!
     const auto candidates = ReliableUdpChannel::parseEndpoints(allAddrs);
 
-    // Reuse our warm STUN-probed UDP socket so the exact Cone NAT pinhole matches!
     QUdpSocket* sock = takeWarmUdpSocket();
     auto* channel = new ReliableUdpChannel(sock, this);
     m_pendingPunches.insert(sessionToken, channel);
@@ -515,7 +635,7 @@ void RendezvousClient::requestConnect(const QString& targetDeviceId, bool prefer
 
     auto& cfg = AppSettings::instance();
     QJsonArray ips;
-    for (const QString& ip : LanDiscovery::localIpv4Addresses()) {
+    for (const QString& ip : LanDiscovery::localIpAddresses()) {
         ips.append(ip);
     }
 
@@ -576,7 +696,7 @@ void RendezvousClient::onSignalError(QAbstractSocket::SocketError) {
 void RendezvousClient::onReconnectTick() {
     if (!m_running || m_serverHost.isEmpty()) return;
     if (m_signalSocket->state() == QAbstractSocket::UnconnectedState) {
-        m_signalSocket->connectToHost(m_serverHost, m_signalPort);
+        connectSignalSocket();
     }
 }
 

@@ -1,7 +1,7 @@
 #include "codec/TileDeltaCodec.h"
+#include "core/WireCodec.h"
 
 #include <QBuffer>
-#include <QDataStream>
 #include <QIODevice>
 #include <QPainter>
 #include <QRect>
@@ -59,6 +59,10 @@ bool TileDeltaEncoder::configure(int width, int height, int fps, QualityPreset q
     return m_width > 0 && m_height > 0;
 }
 
+void TileDeltaEncoder::setDynamicBitrateScale(float scale01) {
+    m_abrScale = std::clamp(scale01, 0.30f, 1.0f);
+}
+
 void TileDeltaEncoder::reset() {
     m_hasPrev = false;
     m_prevBgra.clear();
@@ -78,7 +82,8 @@ bool TileDeltaEncoder::encode(const CapturedFrame& frame, bool forceKeyFrame, En
     }
 
     const bool keyFrame = forceKeyFrame || !m_hasPrev || m_prevBgra.size() != frame.bgra.size();
-    const int jpegQ = jpegQualityForPreset(m_quality);
+    const int baseQ = jpegQualityForPreset(m_quality);
+    const int jpegQ = std::clamp(static_cast<int>(baseQ * (0.45f + 0.55f * m_abrScale)), 32, 96);
 
     // Wrap BGRA buffer as QImage without copying
     const QImage fullImg(frame.bgra.data(),
@@ -133,20 +138,15 @@ bool TileDeltaEncoder::encode(const CapturedFrame& frame, bool forceKeyFrame, En
         }
     }
 
-    QByteArray payload;
-    payload.reserve(keyFrame ? 131072 : 32768);
-    QDataStream ds(&payload, QIODevice::WriteOnly);
-    ds.setVersion(QDataStream::Qt_6_0);
-    ds.setByteOrder(QDataStream::BigEndian);
-
+    WireWriter writer(keyFrame ? 131072 : 32768);
     const uint8_t flags = keyFrame ? 1 : 0;
-    ds << flags << static_cast<uint16_t>(regions.size());
+    writer.writeU8(flags).writeU16(static_cast<uint16_t>(regions.size()));
 
     for (const QRect& r : regions) {
         QByteArray tileBytes;
         uint8_t fmt = TileJpeg;
 
-        if (m_quality == QualityPreset::Ultra && r.width() * r.height() <= 128 * 128) {
+        if (m_quality == QualityPreset::Ultra && m_abrScale >= 0.85f && r.width() * r.height() <= 128 * 128) {
             QImage sub = fullImg.copy(r);
             QByteArray raw(reinterpret_cast<const char*>(sub.constBits()),
                            static_cast<qsizetype>(sub.sizeInBytes()));
@@ -157,12 +157,12 @@ bool TileDeltaEncoder::encode(const CapturedFrame& frame, bool forceKeyFrame, En
             fmt = TileJpeg;
         }
 
-        ds << static_cast<uint16_t>(r.x())
-           << static_cast<uint16_t>(r.y())
-           << static_cast<uint16_t>(r.width())
-           << static_cast<uint16_t>(r.height())
-           << fmt
-           << tileBytes;
+        writer.writeU16(static_cast<uint16_t>(r.x()))
+            .writeU16(static_cast<uint16_t>(r.y()))
+            .writeU16(static_cast<uint16_t>(r.width()))
+            .writeU16(static_cast<uint16_t>(r.height()))
+            .writeU8(fmt)
+            .writeBytes(tileBytes);
     }
 
     m_prevBgra = frame.bgra;
@@ -172,7 +172,7 @@ bool TileDeltaEncoder::encode(const CapturedFrame& frame, bool forceKeyFrame, En
     outPacket.width = frame.width;
     outPacket.height = frame.height;
     outPacket.isKeyFrame = keyFrame;
-    outPacket.payload = std::move(payload);
+    outPacket.payload = writer.finish();
     return true;
 }
 
@@ -181,14 +181,11 @@ bool TileDeltaDecoder::decode(const VideoFrameMsg& frame, QImage& outImage) {
         return false;
     }
 
-    QDataStream ds(frame.payload);
-    ds.setVersion(QDataStream::Qt_6_0);
-    ds.setByteOrder(QDataStream::BigEndian);
-
-    uint8_t flags = 0;
-    uint16_t rectCount = 0;
-    ds >> flags >> rectCount;
-    if (ds.status() != QDataStream::Ok) {
+    WireReader reader(frame.payload);
+    const uint8_t flags = reader.readU8();
+    const uint16_t rectCount = reader.readU16();
+    (void)flags;
+    if (!reader.ok()) {
         return false;
     }
 
@@ -201,11 +198,13 @@ bool TileDeltaDecoder::decode(const VideoFrameMsg& frame, QImage& outImage) {
     painter.setCompositionMode(QPainter::CompositionMode_Source);
 
     for (uint16_t i = 0; i < rectCount; ++i) {
-        uint16_t x = 0, y = 0, w = 0, h = 0;
-        uint8_t fmt = 0;
-        QByteArray tileBytes;
-        ds >> x >> y >> w >> h >> fmt >> tileBytes;
-        if (ds.status() != QDataStream::Ok) {
+        const uint16_t x = reader.readU16();
+        const uint16_t y = reader.readU16();
+        const uint16_t w = reader.readU16();
+        const uint16_t h = reader.readU16();
+        const uint8_t fmt = reader.readU8();
+        const QByteArray tileBytes = reader.readBytes();
+        if (!reader.ok()) {
             return false;
         }
 

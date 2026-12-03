@@ -7,8 +7,11 @@
 #include <QByteArray>
 #include <QObject>
 #include <QTcpSocket>
+#include <QTimer>
+#include <array>
 #include <atomic>
 #include <cstdint>
+#include <deque>
 
 namespace nyandesk {
 
@@ -18,9 +21,14 @@ enum class TransportKind {
     P2pUdp    = 2,
 };
 
+// Framing + AES-256-GCM encrypted connection with 3-tier priority scheduler (Critical > Media > Bulk)
+// Flush-time encryption guarantees Critical (input/ping) overtakes Bulk (file transfer) without breaking GCM sequence order.
 class SecureConnection : public QObject {
     Q_OBJECT
 public:
+    static constexpr qint64 kBulkBackpressureBytes = 64 * 1024;
+    static constexpr qint64 kMediaBackpressureBytes = 512 * 1024;
+
     explicit SecureConnection(QTcpSocket* socket,
                               TransportKind kind = TransportKind::DirectTcp,
                               QObject* parent = nullptr);
@@ -43,6 +51,7 @@ public:
     QString peerAddress() const;
     uint16_t peerPort() const;
     qint64 pendingBytesToWrite() const;
+    int estimatedRttMs() const;
     uint64_t totalBytesSent() const { return m_bytesSent.load(); }
     uint64_t totalBytesReceived() const { return m_bytesReceived.load(); }
 
@@ -55,8 +64,18 @@ signals:
 private slots:
     void onTcpReadyRead();
     void onUdpDataReceived(const QByteArray& chunk);
+    void flushOutgoingQueues();
 
 private:
+    struct PendingFrame {
+        MsgType type;
+        QByteArray payload;
+    };
+
+    void initFlushTimer();
+    qint64 transportPendingBytes() const;
+    bool writeEncodedFrame(MsgType type, const QByteArray& payload);
+    void updateQueuedBytesAtomic();
     void processIncomingBytes(const QByteArray& chunk);
     static QByteArray buildAad(uint16_t msgType, uint64_t seq);
 
@@ -64,6 +83,9 @@ private:
     QTcpSocket* m_socket = nullptr;
     ReliableUdpChannel* m_udp = nullptr;
     QByteArray m_recvBuffer;
+
+    std::array<std::deque<PendingFrame>, 3> m_queues;
+    QTimer* m_flushTimer = nullptr;
 
     bool m_encrypted = false;
     crypto::AesGcmCipher m_sendCipher;
@@ -73,7 +95,8 @@ private:
 
     std::atomic<uint64_t> m_bytesSent{0};
     std::atomic<uint64_t> m_bytesReceived{0};
-    std::atomic<qint64> m_pendingBytes{0};
+    std::atomic<qint64> m_transportPending{0};
+    std::atomic<qint64> m_queuedBytes{0};
 };
 
 } // namespace nyandesk

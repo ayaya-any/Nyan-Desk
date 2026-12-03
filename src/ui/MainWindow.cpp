@@ -176,7 +176,9 @@ void MainWindow::applyServiceConfig() {
                                 cfg.serviceSignalPort(),
                                 cfg.serviceStunSecondaryPort(),
                                 cfg.serviceRelayPort(),
-                                cfg.serviceAccessKey());
+                                cfg.serviceAccessKey(),
+                                cfg.serviceUseTls(),
+                                cfg.serviceCertFingerprint());
         m_rendezvous->start();
     } else {
         m_rendezvous->stop();
@@ -510,7 +512,7 @@ QWidget* MainWindow::buildSettingsPage() {
     m_unattendedRow = new FluentSettingRow(
         FluentIcon::Lock,
         QStringLiteral("无人值守固定密码"),
-        cfg.hasUnattendedPassword() ? QStringLiteral("已设置（使用加盐 SHA-256 哈希安全存储）") : QStringLiteral("未设置，仅允许使用临时随机密码连接"),
+        cfg.hasUnattendedPassword() ? QStringLiteral("已设置（使用 PBKDF2-HMAC-SHA256 10,000 轮安全存储）") : QStringLiteral("未设置，仅允许使用临时随机密码连接"),
         unattBtns,
         inner);
     connect(setUnattBtn, &QAbstractButton::clicked, this, [this]() {
@@ -522,7 +524,7 @@ QWidget* MainWindow::buildSettingsPage() {
                 return;
             }
             AppSettings::instance().setUnattendedPassword(pwd);
-            m_unattendedRow->setDescription(QStringLiteral("已设置（使用加盐 SHA-256 哈希安全存储）"));
+            m_unattendedRow->setDescription(QStringLiteral("已设置（使用 PBKDF2-HMAC-SHA256 10,000 轮安全存储）"));
             FluentToast::showMessage(this, QStringLiteral("无人值守固定密码已保存"), FluentToast::Success);
         }
     });
@@ -532,6 +534,32 @@ QWidget* MainWindow::buildSettingsPage() {
         FluentToast::showMessage(this, QStringLiteral("已清除无人值守固定密码"), FluentToast::Info);
     });
     lay->addWidget(m_unattendedRow);
+
+    auto* idBtns = new QWidget(inner);
+    auto* idLay = new QHBoxLayout(idBtns);
+    idLay->setContentsMargins(0, 0, 0, 0);
+    idLay->setSpacing(8);
+    auto* copyFpBtn = new FluentButton(QStringLiteral("复制本机指纹"), FluentButton::Standard, idBtns);
+    copyFpBtn->setCompact(true);
+    auto* clearTofuBtn = new FluentButton(QStringLiteral("清除受信任主机"), FluentButton::Subtle, idBtns);
+    clearTofuBtn->setCompact(true);
+    idLay->addWidget(copyFpBtn);
+    idLay->addWidget(clearTofuBtn);
+    connect(copyFpBtn, &QAbstractButton::clicked, this, [this]() {
+        QGuiApplication::clipboard()->setText(AppSettings::instance().hostIdentityFingerprint());
+        FluentToast::showMessage(this, QStringLiteral("已复制本机 ECDSA-P256 长期身份指纹"), FluentToast::Success);
+    });
+    connect(clearTofuBtn, &QAbstractButton::clicked, this, [this]() {
+        AppSettings::instance().clearTrustedHosts();
+        FluentToast::showMessage(this, QStringLiteral("已清除全部 TOFU 受信任主机指纹缓存"), FluentToast::Info);
+    });
+    const QString fpPreview = cfg.hostIdentityFingerprint().left(23) + QStringLiteral("...");
+    lay->addWidget(new FluentSettingRow(
+        FluentIcon::Shield,
+        QStringLiteral("主机身份签名与 TOFU 防劫持"),
+        QStringLiteral("本机 ECDSA-P256 指纹：%1").arg(fpPreview),
+        idBtns,
+        inner));
 
     auto* approvalSw = new FluentToggleSwitch(inner);
     approvalSw->setChecked(cfg.requireApproval());
@@ -571,7 +599,17 @@ QWidget* MainWindow::buildSettingsPage() {
     connect(audioSw, &QAbstractButton::toggled, this, [](bool on) {
         AppSettings::instance().setAudioEnabled(on);
     });
-    lay->addWidget(new FluentSettingRow(FluentIcon::Audio, QStringLiteral("启用远程音频转发"), QStringLiteral("通过 Windows WASAPI 环回采集并以低延迟 IMA-ADPCM 传输"), audioSw, inner));
+    lay->addWidget(new FluentSettingRow(FluentIcon::Audio, QStringLiteral("启用远程音频转发"), QStringLiteral("通过 Windows WASAPI 环回采集，默认使用低延迟 Opus 48 kbps（支持 FEC 抗丢包）"), audioSw, inner));
+
+    auto* audioCodecCombo = new FluentComboBox(inner);
+    audioCodecCombo->setFixedWidth(210);
+    audioCodecCombo->addItem(QStringLiteral("Opus 48 kbps (推荐 · 抗丢包)"), static_cast<int>(AudioCodecType::Opus));
+    audioCodecCombo->addItem(QStringLiteral("IMA-ADPCM 384 kbps (兼容回落)"), static_cast<int>(AudioCodecType::ImaAdpcm));
+    audioCodecCombo->setCurrentIndex(cfg.preferredAudioCodec() == AudioCodecType::ImaAdpcm ? 1 : 0);
+    connect(audioCodecCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [audioCodecCombo](int) {
+        AppSettings::instance().setPreferredAudioCodec(static_cast<AudioCodecType>(audioCodecCombo->currentData().toInt()));
+    });
+    lay->addWidget(new FluentSettingRow(FluentIcon::Audio, QStringLiteral("默认音频编码器"), QStringLiteral("Opus 可将音频带宽降低 ~88% 并支持丢包隐藏 (PLC)"), audioCodecCombo, inner));
 
     auto* clipSw = new FluentToggleSwitch(inner);
     clipSw->setChecked(cfg.clipboardSyncEnabled());
@@ -648,7 +686,24 @@ QWidget* MainWindow::buildSettingsPage() {
     connect(p2pSw, &QAbstractButton::toggled, this, [](bool on) {
         AppSettings::instance().setPreferP2pPunch(on);
     });
-    lay->addWidget(new FluentSettingRow(FluentIcon::Play, QStringLiteral("优先尝试 P2P UDP 打洞直连"), QStringLiteral("关闭时强制走服务器加密中继；开启时打洞失败也会自动无缝回退中继"), p2pSw, inner));
+    lay->addWidget(new FluentSettingRow(FluentIcon::Play, QStringLiteral("优先尝试 IPv6/IPv4 P2P UDP 打洞直连"), QStringLiteral("优先直连公网 IPv6；关闭时强制走加密中继；打洞失败自动回退中继"), p2pSw, inner));
+
+    auto* tlsSw = new FluentToggleSwitch(inner);
+    tlsSw->setChecked(cfg.serviceUseTls());
+    connect(tlsSw, &QAbstractButton::toggled, this, [](bool on) {
+        AppSettings::instance().setServiceUseTls(on);
+    });
+    lay->addWidget(new FluentSettingRow(FluentIcon::Shield, QStringLiteral("启用信令 TLS 1.3 加密"), QStringLiteral("需服务端开启 --tls-self-signed 或配置 --tls-cert / --tls-key"), tlsSw, inner));
+
+    auto* tlsFpEdit = new FluentLineEdit(inner);
+    tlsFpEdit->setFixedWidth(260);
+    tlsFpEdit->setText(cfg.serviceCertFingerprint());
+    tlsFpEdit->setPlaceholderText(QStringLiteral("可选：固定服务端证书 SHA-256 指纹 (AA:BB:...)"));
+    connect(tlsFpEdit, &QLineEdit::editingFinished, this, [this, tlsFpEdit]() {
+        AppSettings::instance().setServiceCertFingerprint(tlsFpEdit->text());
+        FluentToast::showMessage(this, QStringLiteral("已更新信令 TLS 证书指纹设置"), FluentToast::Success);
+    });
+    lay->addWidget(new FluentSettingRow(FluentIcon::Lock, QStringLiteral("信令 TLS 证书指纹固定 (Pinning)"), QStringLiteral("留空时允许自签证书；填写后将严格校验服务端证书指纹防劫持"), tlsFpEdit, inner));
 
     lay->addStretch(1);
     return wrapInScrollPage(inner);
@@ -671,7 +726,7 @@ QWidget* MainWindow::buildAboutPage() {
 
     auto* txtCol = new QVBoxLayout();
     txtCol->setSpacing(6);
-    auto* nameLbl = new QLabel(QStringLiteral("Nyan-Desk 远程桌面控制软件  v1.0.0"), heroCard);
+    auto* nameLbl = new QLabel(QStringLiteral("Nyan-Desk 远程桌面控制软件  v1.2.0"), heroCard);
     nameLbl->setFont(FluentTheme::titleFont());
     auto syncName = [nameLbl]() {
         nameLbl->setStyleSheet(QStringLiteral("color: %1;").arg(FluentTheme::instance().palette().textPrimary.name(QColor::HexArgb)));
@@ -679,17 +734,17 @@ QWidget* MainWindow::buildAboutPage() {
     syncName();
     connect(&FluentTheme::instance(), &FluentTheme::themeChanged, nameLbl, syncName);
     txtCol->addWidget(nameLbl);
-    txtCol->addWidget(makeSecondaryLabel(QStringLiteral("基于 C++20 + CMake + Qt 6 Widgets + Windows 11 Fluent Design 打造的轻量级高性能 Windows 远程控制工具。"), heroCard));
+    txtCol->addWidget(makeSecondaryLabel(QStringLiteral("基于 C++20 + CMake + Qt 6 Widgets + Windows 11 Fluent Design 打造的轻量级高性能跨平台远程控制工具。"), heroCard));
 
     auto* badgeRow = new QHBoxLayout();
     badgeRow->setSpacing(8);
     for (const QString& tag : {
-             QStringLiteral("C++20"),
-             QStringLiteral("Qt 6 + Win11 Mica"),
-             QStringLiteral("DXGI + GDI"),
-             QStringLiteral("MF H.264 + Tile-Delta"),
-             QStringLiteral("WASAPI Audio"),
-             QStringLiteral("CNG ECDH-P256 / AES-256-GCM")}) {
+             QStringLiteral("NyanWire v2"),
+             QStringLiteral("RUDP AIMD + ABR"),
+             QStringLiteral("Opus 48kbps FEC"),
+             QStringLiteral("IPv6 P2P + TLS 1.3"),
+             QStringLiteral("ECDSA-P256 TOFU"),
+             QStringLiteral("AES-256-GCM")}) {
         badgeRow->addWidget(new FluentBadge(tag, FluentBadge::Accent, heroCard));
     }
     badgeRow->addStretch(1);
@@ -1021,6 +1076,7 @@ void MainWindow::launchRemoteSession(const QString& addressText, const QString& 
     sessionCfg.targetFps = cfg.targetFps();
     sessionCfg.audioEnabled = cfg.audioEnabled();
     sessionCfg.clipboardEnabled = cfg.clipboardSyncEnabled();
+    sessionCfg.preferredAudioCodec = cfg.preferredAudioCodec();
 
     // Detect 6~12-digit Device ID (with optional spaces like "128 492 301") -> route via Nyan-Desk-Service (P2P + Relay)
     QString digitsOnly = raw;
@@ -1043,13 +1099,30 @@ void MainWindow::launchRemoteSession(const QString& addressText, const QString& 
     } else {
         QString host = raw;
         uint16_t port = kDefaultListenPort;
-        const int colonPos = host.lastIndexOf(QLatin1Char(':'));
-        if (colonPos > 0) {
-            bool ok = false;
-            const int parsed = host.mid(colonPos + 1).toInt(&ok);
-            if (ok && parsed > 0 && parsed <= 65535) {
-                port = static_cast<uint16_t>(parsed);
-                host = host.left(colonPos).trimmed();
+        if (host.startsWith(QLatin1Char('['))) {
+            const int closeBracket = host.indexOf(QLatin1Char(']'));
+            if (closeBracket > 1) {
+                const QString innerHost = host.mid(1, closeBracket - 1).trimmed();
+                if (closeBracket + 2 < host.size() && host[closeBracket + 1] == QLatin1Char(':')) {
+                    bool ok = false;
+                    const int parsed = host.mid(closeBracket + 2).toInt(&ok);
+                    if (ok && parsed > 0 && parsed <= 65535) {
+                        port = static_cast<uint16_t>(parsed);
+                    }
+                }
+                host = innerHost;
+            }
+        } else {
+            const int firstColon = host.indexOf(QLatin1Char(':'));
+            const int lastColon = host.lastIndexOf(QLatin1Char(':'));
+            // Only split host:port when there is a single colon (IPv4 or hostname); leave bare IPv6 intact
+            if (firstColon > 0 && firstColon == lastColon) {
+                bool ok = false;
+                const int parsed = host.mid(lastColon + 1).toInt(&ok);
+                if (ok && parsed > 0 && parsed <= 65535) {
+                    port = static_cast<uint16_t>(parsed);
+                    host = host.left(lastColon).trimmed();
+                }
             }
         }
         sessionWin = new RemoteSessionWindow(host, port, password, sessionCfg);

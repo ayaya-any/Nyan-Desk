@@ -33,6 +33,8 @@ public:
 
     QVector<DiscoveredPeer> peers() const;
     static QStringList localIpv4Addresses();
+    // Global unicast IPv6 (2000::/3) listed first, followed by local IPv4 addresses
+    static QStringList localIpAddresses();
 
 signals:
     void peersUpdated(const QVector<nyandesk::DiscoveredPeer>& peers);

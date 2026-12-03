@@ -3,7 +3,10 @@
 #include "network/ReliableUdpChannel.h"
 
 #include <QHash>
+#include <QList>
 #include <QObject>
+#include <QSslError>
+#include <QSslSocket>
 #include <QTcpSocket>
 #include <QTimer>
 #include <QUdpSocket>
@@ -17,9 +20,9 @@ enum class NatType {
 };
 
 // Persistent client for Rust Nyan-Desk-Service:
-// - Dual-port UDP STUN / NAT type probing (maintaining a warm NAT-mapped QUdpSocket)
-// - TCP Signaling registration, heartbeat, and 9-digit Device ID rendezvous
-// - Synchronized P2P UDP Hole Punching with automatic TCP Relay Fallback
+// - Dual-port UDP STUN / NAT type probing (maintaining a warm dual-stack NAT-mapped QUdpSocket)
+// - Optional TLS 1.3 Signaling registration (with SHA-256 cert fingerprint pinning), heartbeat, and 9-digit Device ID rendezvous
+// - IPv6-first synchronized P2P UDP Hole Punching with automatic TCP Relay Fallback
 class RendezvousClient : public QObject {
     Q_OBJECT
 public:
@@ -31,12 +34,16 @@ public:
                    uint16_t stunPrimaryPort,
                    uint16_t stunSecondaryPort,
                    uint16_t relayPort,
-                   const QString& accessKey);
+                   const QString& accessKey,
+                   bool useTls = false,
+                   const QString& certFingerprint = {});
     void start();
     void stop();
     void setDeviceIdOverride(const QString& deviceId) { m_deviceIdOverride = deviceId; }
 
     bool isRegistered() const { return m_registered; }
+    bool isTlsEnabled() const { return m_useTls; }
+    QString peerTlsFingerprint() const { return m_peerTlsFingerprint; }
     QString statusText() const { return m_statusText; }
     QString publicUdpAddr() const { return m_publicUdpAddr; }
     NatType natType() const { return m_natType; }
@@ -67,6 +74,8 @@ signals:
 
 private slots:
     void onSignalConnected();
+    void onSignalEncrypted();
+    void onSignalSslErrors(const QList<QSslError>& errors);
     void onSignalReadyRead();
     void onSignalDisconnected();
     void onSignalError(QAbstractSocket::SocketError err);
@@ -75,6 +84,8 @@ private slots:
     void onStunReadyRead();
 
 private:
+    void connectSignalSocket();
+    void sendRegistration();
     void sendSignalJson(const QJsonObject& obj);
     void handleServerSignal(const QJsonObject& obj);
     void ensureWarmUdpSocket();
@@ -97,6 +108,9 @@ private:
     uint16_t m_stunSecondaryPort = 19529;
     uint16_t m_relayPort = 19530;
     QString m_accessKey;
+    bool m_useTls = false;
+    QString m_certFingerprint;
+    QString m_peerTlsFingerprint;
     QString m_deviceIdOverride;
 
     bool m_running = false;
@@ -104,12 +118,12 @@ private:
     QString m_statusText;
     QString m_observedIp;
 
-    QTcpSocket* m_signalSocket = nullptr;
+    QSslSocket* m_signalSocket = nullptr;
     QByteArray m_signalRecvBuf;
     QTimer* m_reconnectTimer = nullptr;
     QTimer* m_heartbeatTimer = nullptr;
 
-    // Warm STUN-mapped UDP socket ready to hand straight into ReliableUdpChannel for NAT hole punching
+    // Warm dual-stack STUN-mapped UDP socket ready to hand straight into ReliableUdpChannel for NAT hole punching
     QUdpSocket* m_warmUdp = nullptr;
     QHostAddress m_resolvedServerIp;
     uint64_t m_stunTxPrimary = 0;

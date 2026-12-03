@@ -1,6 +1,7 @@
 #include "network/LanDiscovery.h"
 #include "capture/ScreenCapture.h"
 #include "core/AppSettings.h"
+#include "network/ReliableUdpChannel.h"
 
 #include <QDateTime>
 #include <QJsonDocument>
@@ -64,6 +65,41 @@ QStringList LanDiscovery::localIpv4Addresses() {
             }
         }
     }
+    if (result.isEmpty()) {
+        result.push_back(QStringLiteral("127.0.0.1"));
+    }
+    return result;
+}
+
+QStringList LanDiscovery::localIpAddresses() {
+    QStringList ipv6List;
+    QStringList ipv4List;
+    const auto interfaces = QNetworkInterface::allInterfaces();
+    for (const QNetworkInterface& iface : interfaces) {
+        if (!(iface.flags() & QNetworkInterface::IsUp) ||
+            !(iface.flags() & QNetworkInterface::IsRunning) ||
+            (iface.flags() & QNetworkInterface::IsLoopBack)) {
+            continue;
+        }
+        for (const QNetworkAddressEntry& entry : iface.addressEntries()) {
+            const QHostAddress ip = entry.ip();
+            if (ReliableUdpChannel::isGlobalUnicastIpv6(ip)) {
+                const QString s = ip.toString();
+                if (!ipv6List.contains(s)) {
+                    ipv6List.push_back(s);
+                }
+            } else if (ip.protocol() == QAbstractSocket::IPv4Protocol && !ip.isLoopback()) {
+                const QString s = ip.toString();
+                if (!s.startsWith(QStringLiteral("169.254.")) && !ipv4List.contains(s)) {
+                    ipv4List.push_back(s);
+                }
+            }
+        }
+    }
+
+    QStringList result;
+    result.append(ipv6List);
+    result.append(ipv4List);
     if (result.isEmpty()) {
         result.push_back(QStringLiteral("127.0.0.1"));
     }
