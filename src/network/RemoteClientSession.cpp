@@ -1,0 +1,432 @@
+#include "network/RemoteClientSession.h"
+#include "codec/AudioCodec.h"
+#include "core/AppSettings.h"
+#include "core/Logger.h"
+
+#include <QClipboard>
+#include <QDataStream>
+#include <QDateTime>
+#include <QGuiApplication>
+#include <QTcpSocket>
+
+namespace nyandesk {
+
+RemoteClientSession::RemoteClientSession(QObject* parent) : QObject(parent) {
+    m_pingTimer = new QTimer(this);
+    m_pingTimer->setInterval(2000);
+    connect(m_pingTimer, &QTimer::timeout, this, &RemoteClientSession::onPingTimer);
+
+    m_statsTimer = new QTimer(this);
+    m_statsTimer->setInterval(1000);
+    connect(m_statsTimer, &QTimer::timeout, this, &RemoteClientSession::onStatsTimer);
+
+    if (auto* clip = QGuiApplication::clipboard()) {
+        connect(clip, &QClipboard::dataChanged, this, &RemoteClientSession::onLocalClipboardChanged);
+    }
+}
+
+RemoteClientSession::~RemoteClientSession() {
+    disconnectFromHost();
+}
+
+void RemoteClientSession::connectToHost(const QString& host,
+                                        uint16_t port,
+                                        const QString& password,
+                                        const SessionConfigMsg& initialConfig) {
+    disconnectFromHost();
+    m_manualDisconnect = false;
+    m_authenticated = false;
+    m_host = host.trimmed();
+    m_port = port;
+    m_password = password;
+    m_config = initialConfig;
+
+    auto* socket = new QTcpSocket();
+    m_conn = new SecureConnection(socket, this);
+    m_fileTransfer = new FileTransferManager(
+        [this](MsgType type, const QByteArray& payload) -> bool {
+            return m_conn && m_conn->sendMessage(type, payload);
+        },
+        this);
+    m_fileTransfer->setAllowIncomingOps(true);
+
+    connect(m_conn, &SecureConnection::connected, this, [this]() {
+        emit statusTextChanged(QStringLiteral("已建立连接，正在进行 ECDH-P256 安全握手..."));
+    });
+    connect(m_conn, &SecureConnection::messageReceived, this, &RemoteClientSession::onMessageReceived);
+    connect(m_conn, &SecureConnection::disconnected, this, &RemoteClientSession::onDisconnected);
+    connect(m_conn, &SecureConnection::errorOccurred, this, &RemoteClientSession::onSocketError);
+
+    emit statusTextChanged(QStringLiteral("正在连接 %1:%2 ...").arg(m_host).arg(m_port));
+    socket->connectToHost(m_host, m_port);
+}
+
+void RemoteClientSession::disconnectFromHost() {
+    m_manualDisconnect = true;
+    m_pingTimer->stop();
+    m_statsTimer->stop();
+
+    if (m_audioPlayer) {
+        m_audioPlayer->stop();
+        m_audioPlayer.reset();
+    }
+    m_decoder.reset();
+
+    if (m_conn) {
+        if (m_authenticated && m_conn->isOpen()) {
+            m_conn->sendMessage(MsgType::Disconnect, {});
+        }
+        m_conn->disconnect(this);
+        m_conn->closeConnection();
+        m_conn->deleteLater();
+        m_conn = nullptr;
+    }
+    if (m_fileTransfer) {
+        m_fileTransfer->deleteLater();
+        m_fileTransfer = nullptr;
+    }
+    m_authenticated = false;
+}
+
+void RemoteClientSession::handleServerHello(const QByteArray& payload) {
+    ServerHelloMsg srv;
+    if (!deserializeServerHello(payload, srv)) {
+        emit authFailed(QStringLiteral("服务端握手消息损坏"));
+        disconnectFromHost();
+        return;
+    }
+    if (srv.protocolVersion != kProtocolVersion) {
+        emit authFailed(QStringLiteral("远端协议版本不匹配"));
+        disconnectFromHost();
+        return;
+    }
+
+    m_remoteHostName = srv.hostName;
+    m_remoteDeviceId = srv.deviceId;
+
+    if (!m_ecdh.generate()) {
+        emit authFailed(QStringLiteral("本地 ECDH 密钥初始化失败"));
+        disconnectFromHost();
+        return;
+    }
+
+    const QByteArray sharedSecret = m_ecdh.deriveSharedSecret(srv.serverEcdhPubKey);
+    const QByteArray clientNonce = crypto::randomBytes(32);
+    if (sharedSecret.size() != 32 || clientNonce.size() != 32) {
+        emit authFailed(QStringLiteral("ECDH 密钥协商失败"));
+        disconnectFromHost();
+        return;
+    }
+
+    m_pendingKeys = crypto::deriveSessionKeys(sharedSecret, srv.serverNonce, clientNonce);
+
+    ClientHelloMsg cli;
+    cli.protocolVersion = kProtocolVersion;
+    cli.clientName = AppSettings::instance().hostName();
+    cli.deviceId = AppSettings::instance().deviceId();
+    cli.clientEcdhPubKey = m_ecdh.publicKey();
+    cli.clientNonce = clientNonce;
+
+    const QByteArray tempDigest = crypto::sha256(m_password.toUtf8());
+    cli.tempPasswordProof = crypto::computeAuthProof(m_pendingKeys.authKey, tempDigest, srv.serverNonce, clientNonce);
+
+    if (srv.hasUnattendedPassword && !srv.unattendedSalt.isEmpty()) {
+        const QByteArray unattDigest = crypto::hashPassword(m_password, srv.unattendedSalt);
+        cli.unattendedProof = crypto::computeAuthProof(m_pendingKeys.authKey, unattDigest, srv.serverNonce, clientNonce);
+    }
+
+    emit statusTextChanged(QStringLiteral("正在验证身份凭据..."));
+    m_conn->sendMessage(MsgType::ClientHello, serializeClientHello(cli));
+}
+
+void RemoteClientSession::handleAuthResult(const QByteArray& payload) {
+    AuthResultMsg res;
+    if (!deserializeAuthResult(payload, res)) {
+        emit authFailed(QStringLiteral("鉴权响应解析失败"));
+        disconnectFromHost();
+        return;
+    }
+    if (!res.accepted) {
+        const QString err = res.errorMessage.isEmpty() ? QStringLiteral("鉴权被拒绝") : res.errorMessage;
+        emit authFailed(err);
+        disconnectFromHost();
+        return;
+    }
+
+    if (!m_conn->enableEncryption(m_pendingKeys.c2sKey, m_pendingKeys.c2sSalt, m_pendingKeys.s2cKey, m_pendingKeys.s2cSalt)) {
+        emit authFailed(QStringLiteral("无法启用 AES-256-GCM 会话加密"));
+        disconnectFromHost();
+        return;
+    }
+
+    m_authenticated = true;
+    m_permissions = res.permissions;
+    m_monitors = res.monitors;
+    m_activeMonitor = res.activeMonitor;
+    m_lastRxBytes = m_conn->totalBytesReceived();
+
+    if (m_config.audioEnabled && m_permissions.allowAudio) {
+        m_audioPlayer = std::make_unique<WasapiPlayer>();
+        m_audioPlayer->start();
+    }
+
+    // Send initial session configuration immediately over encrypted channel
+    m_conn->sendMessage(MsgType::SessionConfig, serializeSessionConfig(m_config));
+    m_pingTimer->start();
+    m_statsTimer->start();
+    onPingTimer();
+
+    emit connectedAndAuthenticated(m_remoteHostName, m_monitors);
+}
+
+void RemoteClientSession::handleVideoFrame(const QByteArray& payload) {
+    VideoFrameMsg vf;
+    if (!deserializeVideoFrame(payload, vf)) {
+        return;
+    }
+
+    if (!m_decoder || m_decoder->codecType() != vf.codec) {
+        m_decoder = createVideoDecoder(vf.codec);
+    }
+
+    QImage img;
+    if (m_decoder->decode(vf, img) && !img.isNull()) {
+        ++m_framesThisSecond;
+        m_lastVideoW = img.width();
+        m_lastVideoH = img.height();
+        m_lastCodecName = (vf.codec == VideoCodecType::H264) ? QStringLiteral("H.264") : QStringLiteral("Tile-Delta");
+        emit frameReady(img);
+    }
+}
+
+void RemoteClientSession::handleAudioFrame(const QByteArray& payload) {
+    if (!m_config.audioEnabled || !m_audioPlayer) return;
+    AudioFrameMsg af;
+    if (!deserializeAudioFrame(payload, af)) return;
+
+    if (af.codec == 1) {
+        std::vector<int16_t> pcm;
+        if (ImaAdpcmStereoCodec::decode(af.payload, pcm) && !pcm.empty()) {
+            m_audioPlayer->pushSamples(pcm.data(), pcm.size() / 2);
+        }
+    } else if (af.codec == 0 && af.payload.size() >= 4) {
+        const auto* samples = reinterpret_cast<const int16_t*>(af.payload.constData());
+        m_audioPlayer->pushSamples(samples, static_cast<size_t>(af.payload.size()) / 4);
+    }
+}
+
+void RemoteClientSession::onMessageReceived(MsgType type, const QByteArray& payload) {
+    if (!m_authenticated) {
+        if (type == MsgType::ServerHello) {
+            handleServerHello(payload);
+        } else if (type == MsgType::AuthResult) {
+            handleAuthResult(payload);
+        }
+        return;
+    }
+
+    switch (type) {
+        case MsgType::Pong: {
+            QDataStream ds(payload);
+            ds.setVersion(QDataStream::Qt_6_0);
+            ds.setByteOrder(QDataStream::BigEndian);
+            qint64 sentMs = 0;
+            ds >> sentMs;
+            if (ds.status() == QDataStream::Ok) {
+                m_lastRttMs = static_cast<int>(std::max<qint64>(0, QDateTime::currentMSecsSinceEpoch() - sentMs));
+            }
+            break;
+        }
+        case MsgType::VideoFrame:
+            handleVideoFrame(payload);
+            break;
+        case MsgType::AudioFrame:
+            handleAudioFrame(payload);
+            break;
+        case MsgType::MonitorList: {
+            QVector<MonitorInfo> mons;
+            int32_t actIdx = 0;
+            if (deserializeMonitorList(payload, mons, actIdx)) {
+                m_monitors = mons;
+                m_activeMonitor = actIdx;
+                emit monitorsChanged(m_monitors, m_activeMonitor);
+            }
+            break;
+        }
+        case MsgType::ClipboardText: {
+            if (!m_config.clipboardEnabled) break;
+            const QString text = QString::fromUtf8(payload);
+            if (auto* clip = QGuiApplication::clipboard()) {
+                m_lastClipboardHash = crypto::sha256(payload);
+                clip->setText(text);
+            }
+            break;
+        }
+        case MsgType::Disconnect: {
+            const QString reason = QString::fromUtf8(payload);
+            m_manualDisconnect = true;
+            disconnectFromHost();
+            emit disconnected(reason.isEmpty() ? QStringLiteral("远端已断开连接") : reason);
+            break;
+        }
+        case MsgType::FileListRequest:
+        case MsgType::FileListResponse:
+        case MsgType::FileMkdirRequest:
+        case MsgType::FileMkdirResponse:
+        case MsgType::FileTransferOffer:
+        case MsgType::FileTransferAccept:
+        case MsgType::FileTransferChunk:
+        case MsgType::FileTransferComplete:
+        case MsgType::FileTransferCancel:
+            if (m_fileTransfer) {
+                m_fileTransfer->handleMessage(type, payload);
+            }
+            break;
+        default:
+            break;
+    }
+}
+
+void RemoteClientSession::onDisconnected() {
+    m_pingTimer->stop();
+    m_statsTimer->stop();
+    if (m_audioPlayer) {
+        m_audioPlayer->stop();
+    }
+    const bool wasAuth = m_authenticated;
+    m_authenticated = false;
+    if (!m_manualDisconnect) {
+        emit disconnected(wasAuth ? QStringLiteral("与远端主机的连接已断开") : QStringLiteral("连接在握手完成前断开"));
+    }
+}
+
+void RemoteClientSession::onSocketError(const QString& error) {
+    if (!m_authenticated && !m_manualDisconnect) {
+        emit authFailed(QStringLiteral("网络连接失败: %1").arg(error));
+    }
+}
+
+void RemoteClientSession::onPingTimer() {
+    if (!m_authenticated || !m_conn) return;
+    QByteArray buf;
+    QDataStream ds(&buf, QIODevice::WriteOnly);
+    ds.setVersion(QDataStream::Qt_6_0);
+    ds.setByteOrder(QDataStream::BigEndian);
+    ds << QDateTime::currentMSecsSinceEpoch();
+    m_conn->sendMessage(MsgType::Ping, buf);
+}
+
+void RemoteClientSession::onStatsTimer() {
+    if (!m_authenticated || !m_conn) return;
+    const uint64_t rxNow = m_conn->totalBytesReceived();
+    const uint64_t deltaBytes = rxNow >= m_lastRxBytes ? (rxNow - m_lastRxBytes) : 0;
+    m_lastRxBytes = rxNow;
+
+    SessionStats st;
+    st.rttMs = m_lastRttMs;
+    st.fps = static_cast<double>(m_framesThisSecond);
+    st.mbps = (static_cast<double>(deltaBytes) * 8.0) / 1'000'000.0;
+    st.codecName = m_lastCodecName.isEmpty() ? QStringLiteral("准备中") : m_lastCodecName;
+    st.videoWidth = m_lastVideoW;
+    st.videoHeight = m_lastVideoH;
+    m_framesThisSecond = 0;
+
+    emit statsUpdated(st);
+}
+
+void RemoteClientSession::onLocalClipboardChanged() {
+    if (!m_authenticated || !m_config.clipboardEnabled || !m_permissions.allowClipboard) return;
+    auto* clip = QGuiApplication::clipboard();
+    if (!clip) return;
+    const QString text = clip->text();
+    if (text.isEmpty() || text.size() > 1024 * 1024) return;
+    const QByteArray utf8 = text.toUtf8();
+    const QByteArray hash = crypto::sha256(utf8);
+    if (hash == m_lastClipboardHash) {
+        return;
+    }
+    m_lastClipboardHash = hash;
+    sendClipboardText(text);
+}
+
+void RemoteClientSession::updateConfig(const SessionConfigMsg& cfg) {
+    m_config = cfg;
+    if (m_config.audioEnabled && m_permissions.allowAudio) {
+        if (!m_audioPlayer) {
+            m_audioPlayer = std::make_unique<WasapiPlayer>();
+        }
+        if (!m_audioPlayer->isRunning()) {
+            m_audioPlayer->start();
+        }
+    } else if (m_audioPlayer) {
+        m_audioPlayer->stop();
+    }
+
+    if (m_authenticated && m_conn) {
+        m_conn->sendMessage(MsgType::SessionConfig, serializeSessionConfig(m_config));
+    }
+}
+
+void RemoteClientSession::switchMonitor(int monitorIndex) {
+    if (!m_authenticated || !m_conn) return;
+    m_activeMonitor = monitorIndex;
+    QByteArray buf;
+    QDataStream ds(&buf, QIODevice::WriteOnly);
+    ds.setVersion(QDataStream::Qt_6_0);
+    ds.setByteOrder(QDataStream::BigEndian);
+    ds << static_cast<int32_t>(monitorIndex);
+    m_conn->sendMessage(MsgType::SwitchMonitor, buf);
+}
+
+void RemoteClientSession::requestKeyframe() {
+    if (m_authenticated && m_conn) {
+        m_conn->sendMessage(MsgType::RequestKeyframe, {});
+    }
+}
+
+void RemoteClientSession::sendMouseEvent(const MouseEventMsg& msg) {
+    if (m_authenticated && m_conn && m_permissions.allowInput) {
+        m_conn->sendMessage(MsgType::MouseEvent, serializeMouseEvent(msg));
+    }
+}
+
+void RemoteClientSession::sendKeyEvent(const KeyEventMsg& msg) {
+    if (m_authenticated && m_conn && m_permissions.allowInput) {
+        m_conn->sendMessage(MsgType::KeyEvent, serializeKeyEvent(msg));
+    }
+}
+
+void RemoteClientSession::sendSpecialAction(SpecialKeyAction action) {
+    if (m_authenticated && m_conn && m_permissions.allowInput) {
+        QByteArray b(1, static_cast<char>(static_cast<uint8_t>(action)));
+        m_conn->sendMessage(MsgType::SpecialAction, b);
+    }
+}
+
+void RemoteClientSession::sendClipboardText(const QString& text) {
+    if (m_authenticated && m_conn && m_permissions.allowClipboard) {
+        m_conn->sendMessage(MsgType::ClipboardText, text.toUtf8());
+    }
+}
+
+void RemoteClientSession::setAudioVolume(float volume01) {
+    if (m_audioPlayer) {
+        m_audioPlayer->setVolume(volume01);
+    }
+}
+
+void RemoteClientSession::setAudioMuted(bool muted) {
+    if (m_audioPlayer) {
+        m_audioPlayer->setMuted(muted);
+    }
+}
+
+bool RemoteClientSession::isAudioMuted() const {
+    return m_audioPlayer ? m_audioPlayer->isMuted() : true;
+}
+
+float RemoteClientSession::audioVolume() const {
+    return m_audioPlayer ? m_audioPlayer->volume() : 1.0f;
+}
+
+} // namespace nyandesk
