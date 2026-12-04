@@ -15,7 +15,7 @@ namespace {
 class BrandIconWidget : public QWidget {
 public:
     explicit BrandIconWidget(QWidget* parent = nullptr) : QWidget(parent) {
-        setFixedSize(26, 26);
+        setFixedSize(30, 30);
     }
 
 protected:

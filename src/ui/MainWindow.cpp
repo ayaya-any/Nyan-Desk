@@ -724,9 +724,9 @@ QWidget* MainWindow::buildAboutPage() {
     heroLay->setSpacing(20);
 
     auto* logoLbl = new QLabel(heroCard);
-    logoLbl->setFixedSize(80, 80);
+    logoLbl->setFixedSize(92, 92);
     logoLbl->setAlignment(Qt::AlignCenter);
-    logoLbl->setPixmap(FluentTheme::brandPixmap(80, devicePixelRatioF()));
+    logoLbl->setPixmap(FluentTheme::brandPixmap(92, devicePixelRatioF()));
     heroLay->addWidget(logoLbl, 0, Qt::AlignTop);
 
     auto* txtCol = new QVBoxLayout();
