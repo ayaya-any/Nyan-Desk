@@ -1,0 +1,12 @@
+<RCC>
+    <qresource prefix="/icons">
+        <file>nyan_desktop_16.png</file>
+        <file>nyan_desktop_24.png</file>
+        <file>nyan_desktop_32.png</file>
+        <file>nyan_desktop_48.png</file>
+        <file>nyan_desktop_64.png</file>
+        <file>nyan_desktop_128.png</file>
+        <file>nyan_desktop_256.png</file>
+        <file>nyan_service_64.png</file>
+    </qresource>
+</RCC>

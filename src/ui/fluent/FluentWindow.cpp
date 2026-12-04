@@ -15,14 +15,13 @@ namespace {
 class BrandIconWidget : public QWidget {
 public:
     explicit BrandIconWidget(QWidget* parent = nullptr) : QWidget(parent) {
-        setFixedSize(22, 22);
+        setFixedSize(26, 26);
     }
 
 protected:
     void paintEvent(QPaintEvent*) override {
         QPainter p(this);
-        FluentTheme::drawBrandLogo(p, QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5),
-                                   FluentTheme::instance().palette().accent);
+        FluentTheme::drawBrandLogo(p, QRectF(rect()), FluentTheme::instance().palette().accent);
     }
 };
 

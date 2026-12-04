@@ -5,8 +5,10 @@
 #include <QApplication>
 #include <QColor>
 #include <QFont>
+#include <QIcon>
 #include <QObject>
 #include <QPainter>
+#include <QPixmap>
 #include <QRectF>
 
 namespace nyandesk::ui {
@@ -122,6 +124,8 @@ public:
     static QFont monoFont(int pointSize = 13);
     static QFont iconFont(int pixelSize = 16);
 
+    static const QIcon& brandIcon();
+    static QPixmap brandPixmap(int logicalSize, qreal devicePixelRatio = 1.0);
     static void drawBrandLogo(QPainter& p, const QRectF& rect, const QColor& accent);
 
 signals:

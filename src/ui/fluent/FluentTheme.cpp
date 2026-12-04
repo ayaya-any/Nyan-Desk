@@ -2,8 +2,10 @@
 #include "ui/fluent/Win11WindowHelper.h"
 
 #include <QFontDatabase>
+#include <QPaintDevice>
 #include <QPainterPath>
 #include <algorithm>
+#include <cmath>
 
 namespace nyandesk::ui {
 
@@ -332,11 +334,81 @@ QFont FluentTheme::iconFont(int pixelSize) {
     return f;
 }
 
+const QIcon& FluentTheme::brandIcon() {
+    static const QIcon icon = []() {
+        QIcon ic;
+        for (int sz : {16, 24, 32, 48, 64, 128, 256}) {
+            const QString path = QStringLiteral(":/icons/nyan_desktop_%1.png").arg(sz);
+            QPixmap pm(path);
+            if (!pm.isNull()) {
+                ic.addPixmap(pm);
+            }
+        }
+        return ic;
+    }();
+    return icon;
+}
+
+QPixmap FluentTheme::brandPixmap(int logicalSize, qreal devicePixelRatio) {
+    const qreal dpr = std::max<qreal>(1.0, devicePixelRatio);
+    const int physicalPx = std::max(16, static_cast<int>(std::ceil(logicalSize * dpr)));
+
+    // Pick the smallest pre-rendered asset >= physicalPx (or largest available) for crisp HiDPI rendering
+    static constexpr int kAvailableSizes[] = {16, 24, 32, 48, 64, 128, 256};
+    int chosen = 256;
+    for (int s : kAvailableSizes) {
+        if (s >= physicalPx) {
+            chosen = s;
+            break;
+        }
+    }
+
+    QPixmap src(QStringLiteral(":/icons/nyan_desktop_%1.png").arg(chosen));
+    if (!src.isNull()) {
+        QPixmap scaled = (src.width() == physicalPx && src.height() == physicalPx)
+                             ? src
+                             : src.scaled(physicalPx, physicalPx, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        scaled.setDevicePixelRatio(dpr);
+        return scaled;
+    }
+
+    // Fallback: draw vector logo if Qt resources were not linked
+    QPixmap fallback(physicalPx, physicalPx);
+    fallback.fill(Qt::transparent);
+    fallback.setDevicePixelRatio(dpr);
+    QPainter p(&fallback);
+    drawBrandLogo(p, QRectF(0, 0, logicalSize, logicalSize), FluentTheme::instance().palette().accent);
+    return fallback;
+}
+
 void FluentTheme::drawBrandLogo(QPainter& p, const QRectF& rect, const QColor& accent) {
     p.save();
     p.setRenderHint(QPainter::Antialiasing, true);
+    p.setRenderHint(QPainter::SmoothPixmapTransform, true);
 
-    // Rounded Fluent squircle background with soft gradient
+    const qreal dpr = p.device() ? std::max<qreal>(1.0, p.device()->devicePixelRatioF()) : 1.0;
+    const int logicalPx = std::max(16, static_cast<int>(std::ceil(std::max(rect.width(), rect.height()))));
+    const int physicalPx = static_cast<int>(std::ceil(logicalPx * dpr));
+
+    static constexpr int kAvailableSizes[] = {16, 24, 32, 48, 64, 128, 256};
+    int chosen = 256;
+    for (int s : kAvailableSizes) {
+        if (s >= physicalPx) {
+            chosen = s;
+            break;
+        }
+    }
+
+    QPixmap pm(QStringLiteral(":/icons/nyan_desktop_%1.png").arg(chosen));
+    if (!pm.isNull()) {
+        const qreal side = std::min(rect.width(), rect.height());
+        const QRectF target(rect.center().x() - side * 0.5, rect.center().y() - side * 0.5, side, side);
+        p.drawPixmap(target, pm, QRectF(0, 0, pm.width(), pm.height()));
+        p.restore();
+        return;
+    }
+
+    // Fallback geometric logo when resources are unavailable
     QLinearGradient grad(rect.topLeft(), rect.bottomRight());
     grad.setColorAt(0.0, accent.lighter(118));
     grad.setColorAt(1.0, accent.darker(115));

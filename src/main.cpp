@@ -36,6 +36,7 @@ int main(int argc, char* argv[]) {
 
     nyandesk::AppSettings::instance().load();
     nyandesk::ui::FluentTheme::instance().refresh();
+    app.setWindowIcon(nyandesk::ui::FluentTheme::brandIcon());
 
     nyandesk::ui::MainWindow mainWindow;
     mainWindow.show();

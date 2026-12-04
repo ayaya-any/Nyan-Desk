@@ -158,16 +158,16 @@ target_link_libraries(nyandesk_ui PUBLIC
     shell32
 )
 
-qt_add_executable(NyanDesk WIN32 src/main.cpp)
+qt_add_executable(NyanDesk WIN32 src/main.cpp src/resources/icons.qrc)
 target_link_libraries(NyanDesk PRIVATE nyandesk_ui)
 
-# High-DPI per-monitor v2 manifest for crisp rendering on Windows 11
+# High-DPI per-monitor v2 manifest & Windows executable icon for crisp rendering on Windows 11
 if(MSVC)
-    target_sources(NyanDesk PRIVATE src/app.manifest)
+    target_sources(NyanDesk PRIVATE src/app.manifest src/resources/app.rc)
 endif()
 
 enable_testing()
-add_executable(NyanDeskTests tests/CoreTests.cpp)
+add_executable(NyanDeskTests tests/CoreTests.cpp src/resources/icons.qrc)
 target_link_libraries(NyanDeskTests PRIVATE
     nyandesk_ui
     Qt6::Test

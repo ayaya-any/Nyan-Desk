@@ -19,6 +19,9 @@ namespace nyandesk::ui {
 namespace {
 
 QIcon createBrandAppIcon() {
+    if (!FluentTheme::brandIcon().isNull()) {
+        return FluentTheme::brandIcon();
+    }
     QPixmap pm(64, 64);
     pm.fill(Qt::transparent);
     QPainter p(&pm);
@@ -721,7 +724,9 @@ QWidget* MainWindow::buildAboutPage() {
     heroLay->setSpacing(20);
 
     auto* logoLbl = new QLabel(heroCard);
-    logoLbl->setPixmap(createBrandAppIcon().pixmap(64, 64));
+    logoLbl->setFixedSize(80, 80);
+    logoLbl->setAlignment(Qt::AlignCenter);
+    logoLbl->setPixmap(FluentTheme::brandPixmap(80, devicePixelRatioF()));
     heroLay->addWidget(logoLbl, 0, Qt::AlignTop);
 
     auto* txtCol = new QVBoxLayout();
