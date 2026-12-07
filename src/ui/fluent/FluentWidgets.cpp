@@ -399,6 +399,219 @@ void FluentComboBox::paintEvent(QPaintEvent*) {
     p.drawText(QRectF(width() - 28, 0, 22, height()), Qt::AlignCenter, QString(QChar(0xE70D)));
 }
 
+// ==================== FluentSpinBox ====================
+
+namespace {
+
+class SpinStepButton : public QAbstractButton {
+public:
+    SpinStepButton(bool isUp, QWidget* parent) : QAbstractButton(parent), m_isUp(isUp) {
+        setFocusPolicy(Qt::NoFocus);
+        setCursor(Qt::PointingHandCursor);
+        setAutoRepeat(true);
+        setAutoRepeatDelay(350);
+        setAutoRepeatInterval(60);
+        setAttribute(Qt::WA_Hover, true);
+    }
+
+protected:
+    void enterEvent(QEnterEvent*) override {
+        m_hovered = true;
+        update();
+    }
+    void leaveEvent(QEvent*) override {
+        m_hovered = false;
+        m_pressed = false;
+        update();
+    }
+    void mousePressEvent(QMouseEvent* e) override {
+        m_pressed = true;
+        update();
+        QAbstractButton::mousePressEvent(e);
+    }
+    void mouseReleaseEvent(QMouseEvent* e) override {
+        m_pressed = false;
+        update();
+        QAbstractButton::mouseReleaseEvent(e);
+    }
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        const auto& pal = FluentTheme::instance().palette();
+
+        if (isEnabled() && (m_hovered || m_pressed)) {
+            p.setPen(Qt::NoPen);
+            p.setBrush(m_pressed ? pal.subtlePressed : pal.subtleHover);
+            p.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 3.0, 3.0);
+        }
+
+        const QColor fg = isEnabled() ? (m_hovered ? pal.textPrimary : pal.textSecondary) : pal.textDisabled;
+        QPen pen(fg, 1.35, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+        p.setPen(pen);
+        p.setBrush(Qt::NoBrush);
+
+        const QPointF c = QRectF(rect()).center();
+        const qreal dx = 3.2;
+        const qreal dy = 1.6;
+        QPainterPath chevron;
+        if (m_isUp) {
+            chevron.moveTo(c.x() - dx, c.y() + dy);
+            chevron.lineTo(c.x(), c.y() - dy);
+            chevron.lineTo(c.x() + dx, c.y() + dy);
+        } else {
+            chevron.moveTo(c.x() - dx, c.y() - dy);
+            chevron.lineTo(c.x(), c.y() + dy);
+            chevron.lineTo(c.x() + dx, c.y() - dy);
+        }
+        p.drawPath(chevron);
+    }
+
+private:
+    bool m_isUp = true;
+    bool m_hovered = false;
+    bool m_pressed = false;
+};
+
+} // namespace
+
+FluentSpinBox::FluentSpinBox(QWidget* parent) : QSpinBox(parent) {
+    setMinimumHeight(34);
+    setFrame(false);
+    setButtonSymbols(QAbstractSpinBox::NoButtons);
+    setFont(FluentTheme::bodyFont());
+    setAttribute(Qt::WA_Hover, true);
+    setContentsMargins(0, 0, 26, 0);
+
+    m_upBtn = new SpinStepButton(true, this);
+    m_downBtn = new SpinStepButton(false, this);
+    connect(m_upBtn, &QAbstractButton::clicked, this, &QSpinBox::stepUp);
+    connect(m_downBtn, &QAbstractButton::clicked, this, &QSpinBox::stepDown);
+
+    if (auto* le = lineEdit()) {
+        le->setFrame(false);
+        le->setTextMargins(8, 0, 2, 2);
+        le->installEventFilter(this);
+        connect(le, &QLineEdit::editingFinished, this, qOverload<>(&QWidget::update));
+    }
+
+    refreshPalette();
+    layoutStepButtons();
+    connect(&FluentTheme::instance(), &FluentTheme::themeChanged, this, &FluentSpinBox::refreshPalette);
+}
+
+QSize FluentSpinBox::sizeHint() const {
+    QSize sz = QSpinBox::sizeHint();
+    sz.setWidth(std::max(sz.width() + 34, 96));
+    sz.setHeight(std::max(sz.height(), 34));
+    return sz;
+}
+
+void FluentSpinBox::refreshPalette() {
+    const auto& pal = FluentTheme::instance().palette();
+    setStyleSheet(QStringLiteral("QSpinBox { background: transparent; border: none; padding: 0px; }"));
+    if (auto* le = lineEdit()) {
+        QPalette qp = le->palette();
+        qp.setColor(QPalette::Base, Qt::transparent);
+        qp.setColor(QPalette::Window, Qt::transparent);
+        qp.setColor(QPalette::Text, pal.textPrimary);
+        qp.setColor(QPalette::Highlight, pal.accent);
+        qp.setColor(QPalette::HighlightedText, pal.textOnAccent);
+        le->setPalette(qp);
+        le->setStyleSheet(QStringLiteral(
+                              "QLineEdit { background: transparent; border: none; color: %1; selection-background-color: %2; selection-color: %3; }")
+                              .arg(pal.textPrimary.name(QColor::HexArgb),
+                                   pal.accent.name(),
+                                   pal.textOnAccent.name()));
+    }
+    if (m_upBtn) m_upBtn->update();
+    if (m_downBtn) m_downBtn->update();
+    update();
+}
+
+void FluentSpinBox::layoutStepButtons() {
+    if (!m_upBtn || !m_downBtn) return;
+    constexpr int btnW = 22;
+    constexpr int rightPad = 4;
+    constexpr int vPad = 3;
+    constexpr int gap = 1;
+    const int availH = std::max(20, height() - vPad * 2 - gap);
+    const int upH = availH / 2;
+    const int downH = availH - upH;
+    const int x = width() - btnW - rightPad;
+
+    m_upBtn->setGeometry(x, vPad, btnW, upH);
+    m_downBtn->setGeometry(x, vPad + upH + gap, btnW, downH);
+
+    if (auto* le = lineEdit()) {
+        le->setGeometry(2, 1, std::max(10, x - 4), std::max(10, height() - 3));
+    }
+}
+
+void FluentSpinBox::resizeEvent(QResizeEvent* event) {
+    QSpinBox::resizeEvent(event);
+    layoutStepButtons();
+}
+
+void FluentSpinBox::enterEvent(QEnterEvent* event) {
+    m_hovered = true;
+    update();
+    QSpinBox::enterEvent(event);
+}
+
+void FluentSpinBox::leaveEvent(QEvent* event) {
+    m_hovered = false;
+    update();
+    QSpinBox::leaveEvent(event);
+}
+
+void FluentSpinBox::changeEvent(QEvent* event) {
+    QSpinBox::changeEvent(event);
+    if (event && event->type() == QEvent::EnabledChange) {
+        if (m_upBtn) m_upBtn->setEnabled(isEnabled());
+        if (m_downBtn) m_downBtn->setEnabled(isEnabled());
+        update();
+    }
+}
+
+bool FluentSpinBox::eventFilter(QObject* watched, QEvent* event) {
+    if (watched == lineEdit() && event) {
+        const auto t = event->type();
+        if (t == QEvent::FocusIn || t == QEvent::FocusOut) {
+            update();
+        }
+    }
+    return QSpinBox::eventFilter(watched, event);
+}
+
+void FluentSpinBox::paintEvent(QPaintEvent*) {
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing, true);
+
+    const auto& pal = FluentTheme::instance().palette();
+    const bool focused = hasFocus() || (lineEdit() && lineEdit()->hasFocus());
+    const QRectF r = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
+
+    QColor bg = pal.controlBg;
+    if (focused) {
+        bg = pal.dark ? QColor(30, 30, 30, 230) : QColor(255, 255, 255, 248);
+    } else if (m_hovered) {
+        bg = pal.controlBgHover;
+    }
+
+    p.setPen(QPen(pal.controlStroke, 1.0));
+    p.setBrush(bg);
+    p.drawRoundedRect(r, 5.0, 5.0);
+
+    // Subtle bottom bevel or WinUI 3 focus accent underline
+    if (focused) {
+        p.setPen(QPen(pal.accent, 2.0));
+        p.drawLine(QPointF(r.left() + 4, r.bottom() - 0.5), QPointF(r.right() - 4, r.bottom() - 0.5));
+    } else {
+        p.setPen(QPen(pal.controlStrokeBottom, 1.0));
+        p.drawLine(QPointF(r.left() + 4, r.bottom()), QPointF(r.right() - 4, r.bottom()));
+    }
+}
+
 // ==================== FluentBadge ====================
 
 FluentBadge::FluentBadge(const QString& text, Tone tone, QWidget* parent)

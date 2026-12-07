@@ -97,7 +97,7 @@ AccountLoginDialog::AccountLoginDialog(RendezvousClient* rendezvous, QWidget* pa
     auto* loginBtns = new QHBoxLayout();
     loginBtns->addStretch(1);
     auto* cancelBtn = new FluentButton(QStringLiteral("取消"), FluentButton::Standard, loginPage);
-    m_loginBtn = new FluentButton(QStringLiteral("登录账号"), FluentButton::Primary, loginPage);
+    m_loginBtn = new FluentButton(QStringLiteral("登录"), FluentButton::Primary, loginPage);
     m_loginBtn->setIconGlyph(FluentIcon::Person);
     connect(cancelBtn, &QAbstractButton::clicked, this, &QDialog::reject);
     connect(m_loginBtn, &QAbstractButton::clicked, this, &AccountLoginDialog::onSubmitLogin);
@@ -218,7 +218,7 @@ void AccountLoginDialog::onLoginResult(bool ok,
                                        const QString& message) {
     m_busy = false;
     m_loginBtn->setEnabled(true);
-    m_loginBtn->setText(QStringLiteral("登录账号"));
+    m_loginBtn->setText(QStringLiteral("登录"));
 
     if (ok) {
         AppSettings::instance().setServiceAccountSession(sessionToken, username, displayName);

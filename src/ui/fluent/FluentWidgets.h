@@ -8,6 +8,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QSlider>
+#include <QSpinBox>
 #include <QTimer>
 #include <QVariantAnimation>
 #include <QWidget>
@@ -118,6 +119,30 @@ public:
 
 protected:
     void paintEvent(QPaintEvent* event) override;
+};
+
+// Authentic WinUI 3 NumberBox / SpinBox with custom vertical Fluent chevron steppers
+class FluentSpinBox : public QSpinBox {
+    Q_OBJECT
+public:
+    explicit FluentSpinBox(QWidget* parent = nullptr);
+    QSize sizeHint() const override;
+
+protected:
+    void paintEvent(QPaintEvent* event) override;
+    void resizeEvent(QResizeEvent* event) override;
+    void enterEvent(QEnterEvent* event) override;
+    void leaveEvent(QEvent* event) override;
+    void changeEvent(QEvent* event) override;
+    bool eventFilter(QObject* watched, QEvent* event) override;
+
+private:
+    void refreshPalette();
+    void layoutStepButtons();
+
+    QAbstractButton* m_upBtn = nullptr;
+    QAbstractButton* m_downBtn = nullptr;
+    bool m_hovered = false;
 };
 
 // Win11 Status Pill Badge

@@ -252,11 +252,30 @@ void FluentTheme::applyToApplication(QApplication* app) const {
             color: %2;
             border: 1px solid %3;
             border-radius: 5px;
-            padding: 4px 8px;
+            padding: 4px 26px 4px 10px;
             min-height: 24px;
         }
         QSpinBox:focus {
             border-bottom: 2px solid %5;
+        }
+        QSpinBox::up-button, QSpinBox::down-button {
+            subcontrol-origin: border;
+            width: 22px;
+            background: transparent;
+            border: none;
+        }
+        QSpinBox::up-button {
+            subcontrol-position: top right;
+            margin: 2px 3px 0px 0px;
+            border-radius: 3px;
+        }
+        QSpinBox::down-button {
+            subcontrol-position: bottom right;
+            margin: 0px 3px 2px 0px;
+            border-radius: 3px;
+        }
+        QSpinBox::up-button:hover, QSpinBox::down-button:hover {
+            background-color: %4;
         }
         QProgressBar {
             background-color: %4;

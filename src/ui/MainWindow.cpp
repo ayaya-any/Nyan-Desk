@@ -109,7 +109,7 @@ MainWindow::MainWindow(QWidget* parent) : FluentWindow(QStringLiteral("Nyan-Desk
     addNavPage(FluentIcon::Info, QStringLiteral("关于"), buildAboutPage(), true);
 
     // TitleBar account entry button (ONLY visible when Relay Service is configured)
-    m_accountTitleBtn = new FluentButton(QStringLiteral("登录账号"), FluentButton::Subtle, this);
+    m_accountTitleBtn = new FluentButton(QStringLiteral("登录"), FluentButton::Subtle, this);
     m_accountTitleBtn->setCompact(true);
     m_accountTitleBtn->setIconGlyph(FluentIcon::Person);
     m_accountTitleBtn->setToolTip(QStringLiteral("登录中继服务普通成员账号"));
@@ -256,7 +256,7 @@ void MainWindow::refreshAccountEntryUi() {
             m_accountTitleBtn->setVariant(FluentButton::Subtle);
             m_accountTitleBtn->setToolTip(QStringLiteral("已登录普通成员 @%1（点击管理或退出）").arg(cfg.serviceAccountUsername()));
         } else {
-            m_accountTitleBtn->setText(QStringLiteral("登录成员账号"));
+            m_accountTitleBtn->setText(QStringLiteral("登录"));
             m_accountTitleBtn->setVariant(FluentButton::Primary);
             m_accountTitleBtn->setToolTip(QStringLiteral("连接中继服务器必须先登录普通成员账号"));
         }
@@ -268,7 +268,7 @@ void MainWindow::refreshAccountEntryUi() {
             m_homeAccountBtn->setText(QStringLiteral("@%1").arg(cfg.serviceAccountUsername()));
             m_homeAccountBtn->setVariant(FluentButton::Subtle);
         } else {
-            m_homeAccountBtn->setText(QStringLiteral("登录成员账号"));
+            m_homeAccountBtn->setText(QStringLiteral("登录"));
             m_homeAccountBtn->setVariant(FluentButton::Primary);
         }
     }
@@ -285,7 +285,7 @@ void MainWindow::refreshAccountEntryUi() {
         }
     }
     if (m_relayAccountLoginBtn) {
-        m_relayAccountLoginBtn->setText(loggedIn ? QStringLiteral("账号管理") : QStringLiteral("登录账号"));
+        m_relayAccountLoginBtn->setText(loggedIn ? QStringLiteral("账号管理") : QStringLiteral("登录"));
         m_relayAccountLoginBtn->setVariant(loggedIn ? FluentButton::Standard : FluentButton::Primary);
     }
     if (m_relayAccountLogoutBtn) {
@@ -448,7 +448,7 @@ QWidget* MainWindow::buildHomePage() {
     secFooter->setSpacing(8);
     auto* secBadge = new FluentBadge(QStringLiteral("AES-256-GCM"), FluentBadge::Accent, hostCard);
     m_serviceStatusBadge = new FluentBadge(QStringLiteral("未启用中继服务"), FluentBadge::Neutral, hostCard);
-    m_homeAccountBtn = new FluentButton(QStringLiteral("账号登录"), FluentButton::Standard, hostCard);
+    m_homeAccountBtn = new FluentButton(QStringLiteral("登录"), FluentButton::Standard, hostCard);
     m_homeAccountBtn->setCompact(true);
     m_homeAccountBtn->setIconGlyph(FluentIcon::Person);
     m_homeAccountBtn->setVisible(false);
@@ -665,7 +665,7 @@ QWidget* MainWindow::buildSettingsPage() {
     lay->addSpacing(10);
     lay->addWidget(makeSectionHeading(QStringLiteral("安全与被控接入"), inner));
 
-    auto* portSpin = new QSpinBox(inner);
+    auto* portSpin = new FluentSpinBox(inner);
     portSpin->setRange(1024, 65535);
     portSpin->setValue(cfg.listenPort());
     portSpin->setFixedWidth(120);
@@ -826,17 +826,18 @@ QWidget* MainWindow::buildSettingsPage() {
     auto* portsWidget = new QWidget(inner);
     auto* portsLay = new QHBoxLayout(portsWidget);
     portsLay->setContentsMargins(0, 0, 0, 0);
-    portsLay->setSpacing(6);
-    auto* sigSpin = new QSpinBox(portsWidget);
+    portsLay->setSpacing(8);
+
+    auto* sigSpin = new FluentSpinBox(portsWidget);
     sigSpin->setRange(1024, 65535);
     sigSpin->setValue(cfg.serviceSignalPort());
-    sigSpin->setPrefix(QStringLiteral("信令 "));
-    sigSpin->setFixedWidth(115);
-    auto* relaySpin = new QSpinBox(portsWidget);
+    sigSpin->setFixedWidth(104);
+
+    auto* relaySpin = new FluentSpinBox(portsWidget);
     relaySpin->setRange(1024, 65535);
     relaySpin->setValue(cfg.serviceRelayPort());
-    relaySpin->setPrefix(QStringLiteral("中继 "));
-    relaySpin->setFixedWidth(115);
+    relaySpin->setFixedWidth(104);
+
     connect(sigSpin, &QSpinBox::editingFinished, this, [sigSpin]() {
         AppSettings::instance().setServiceSignalPort(static_cast<uint16_t>(sigSpin->value()));
         AppSettings::instance().setServiceStunSecondaryPort(static_cast<uint16_t>(sigSpin->value() + 1));
@@ -844,7 +845,10 @@ QWidget* MainWindow::buildSettingsPage() {
     connect(relaySpin, &QSpinBox::editingFinished, this, [relaySpin]() {
         AppSettings::instance().setServiceRelayPort(static_cast<uint16_t>(relaySpin->value()));
     });
+    portsLay->addWidget(makeSecondaryLabel(QStringLiteral("信令"), portsWidget));
     portsLay->addWidget(sigSpin);
+    portsLay->addSpacing(4);
+    portsLay->addWidget(makeSecondaryLabel(QStringLiteral("中继"), portsWidget));
     portsLay->addWidget(relaySpin);
     lay->addWidget(new FluentSettingRow(FluentIcon::Settings, QStringLiteral("服务端端口"), QStringLiteral("默认信令/主 STUN 为 19528（次 STUN 自动 +1），中继端口为 19530"), portsWidget, inner));
 
@@ -877,7 +881,7 @@ QWidget* MainWindow::buildSettingsPage() {
     auto* acctLay = new QHBoxLayout(acctBtns);
     acctLay->setContentsMargins(0, 0, 0, 0);
     acctLay->setSpacing(8);
-    m_relayAccountLoginBtn = new FluentButton(QStringLiteral("登录账号"), FluentButton::Primary, acctBtns);
+    m_relayAccountLoginBtn = new FluentButton(QStringLiteral("登录"), FluentButton::Primary, acctBtns);
     m_relayAccountLoginBtn->setCompact(true);
     m_relayAccountLoginBtn->setIconGlyph(FluentIcon::Person);
     m_relayAccountLogoutBtn = new FluentButton(QStringLiteral("退出登录"), FluentButton::Subtle, acctBtns);
