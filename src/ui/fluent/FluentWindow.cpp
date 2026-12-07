@@ -128,7 +128,8 @@ FluentWindow::FluentWindow(const QString& title, QWidget* parent) : QWidget(pare
     // ---- Custom Win11 TitleBar ----
     m_titleBar = new QWidget(this);
     m_titleBar->setFixedHeight(44);
-    auto* tbLayout = new QHBoxLayout(m_titleBar);
+    m_titleBarLayout = new QHBoxLayout(m_titleBar);
+    auto* tbLayout = m_titleBarLayout;
     tbLayout->setContentsMargins(16, 0, 0, 0);
     tbLayout->setSpacing(10);
 
@@ -247,6 +248,17 @@ void FluentWindow::selectPage(int index) {
     m_stack->setCurrentIndex(index);
     for (int i = 0; i < m_navButtons.size(); ++i) {
         m_navButtons[i]->setChecked(i == index);
+    }
+}
+
+void FluentWindow::addTitleBarAction(QWidget* widget) {
+    if (!m_titleBarLayout || !widget) return;
+    widget->setParent(m_titleBar);
+    const int themeIdx = m_titleBarLayout->indexOf(m_themeBtn);
+    if (themeIdx >= 0) {
+        m_titleBarLayout->insertWidget(themeIdx, widget, 0, Qt::AlignVCenter);
+    } else {
+        m_titleBarLayout->addWidget(widget, 0, Qt::AlignVCenter);
     }
 }
 

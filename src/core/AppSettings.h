@@ -142,6 +142,16 @@ public:
     bool preferP2pPunch() const { return m_preferP2pPunch; }
     void setPreferP2pPunch(bool prefer);
 
+    bool hasRelayServiceConfigured() const { return m_serviceEnabled && !m_serviceHost.trimmed().isEmpty(); }
+
+    // Relay Service Member Account session (only active when Relay Service is configured)
+    QString serviceAccountToken() const { return m_serviceAccountToken; }
+    QString serviceAccountUsername() const { return m_serviceAccountUsername; }
+    QString serviceAccountDisplayName() const { return m_serviceAccountDisplayName; }
+    bool hasServiceAccountSession() const { return !m_serviceAccountToken.isEmpty(); }
+    void setServiceAccountSession(const QString& token, const QString& username, const QString& displayName);
+    void clearServiceAccountSession();
+
     // Connection history & favorites
     QVector<ConnectionRecord> connections() const { return m_connections; }
     void upsertConnection(const QString& host, uint16_t port, const QString& alias = {}, const QString& deviceId = {});
@@ -154,6 +164,7 @@ signals:
     void appearanceChanged();
     void connectionsChanged();
     void tempPasswordChanged(const QString& newPassword);
+    void accountSessionChanged();
 
 private:
     AppSettings();
@@ -191,6 +202,9 @@ private:
     bool m_serviceUseTls = false;
     QString m_serviceCertFingerprint;
     bool m_preferP2pPunch = true;
+    QString m_serviceAccountToken;
+    QString m_serviceAccountUsername;
+    QString m_serviceAccountDisplayName;
 
     crypto::EcdsaIdentityKeyPair m_identityKey;
     QMap<QString, QString> m_trustedHosts;

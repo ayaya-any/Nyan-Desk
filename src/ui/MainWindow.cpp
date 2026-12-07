@@ -1,5 +1,6 @@
 #include "ui/MainWindow.h"
 #include "core/AppSettings.h"
+#include "ui/AccountLoginDialog.h"
 #include "ui/ConnectionApprovalDialog.h"
 #include "ui/RemoteSessionWindow.h"
 #include "ui/fluent/FluentTheme.h"
@@ -91,6 +92,14 @@ MainWindow::MainWindow(QWidget* parent) : FluentWindow(QStringLiteral("Nyan-Desk
     addNavPage(FluentIcon::Settings, QStringLiteral("设置"), buildSettingsPage());
     addNavPage(FluentIcon::Info, QStringLiteral("关于"), buildAboutPage(), true);
 
+    // TitleBar account entry button (ONLY visible when Relay Service is configured)
+    m_accountTitleBtn = new FluentButton(QStringLiteral("登录账号"), FluentButton::Subtle, this);
+    m_accountTitleBtn->setCompact(true);
+    m_accountTitleBtn->setIconGlyph(FluentIcon::Person);
+    m_accountTitleBtn->setToolTip(QStringLiteral("登录中继服务普通成员账号"));
+    connect(m_accountTitleBtn, &QAbstractButton::clicked, this, &MainWindow::openAccountLoginDialog);
+    addTitleBarAction(m_accountTitleBtn);
+
     setupTrayIcon();
 
     connect(m_hostServer, &RemoteHostServer::listeningStateChanged, this, &MainWindow::onHostListeningChanged);
@@ -103,8 +112,26 @@ MainWindow::MainWindow(QWidget* parent) : FluentWindow(QStringLiteral("Nyan-Desk
     connect(m_rendezvous, &RendezvousClient::registrationChanged, this, [this](bool registered, const QString& status, NatType) {
         if (!m_serviceStatusBadge) return;
         m_serviceStatusBadge->setText(status);
-        m_serviceStatusBadge->setTone(registered ? FluentBadge::Success : FluentBadge::Neutral);
-        m_serviceStatusBadge->setShowDot(registered);
+        const bool needAccount = !registered && m_rendezvous && m_rendezvous->isAccountAuthRequired()
+                                 && !AppSettings::instance().hasServiceAccountSession();
+        m_serviceStatusBadge->setTone(registered ? FluentBadge::Success
+                                                 : (needAccount ? FluentBadge::Warning : FluentBadge::Neutral));
+        m_serviceStatusBadge->setShowDot(registered || needAccount);
+        refreshAccountEntryUi();
+    });
+    connect(m_rendezvous, &RendezvousClient::accountStateChanged, this, [this](bool loggedIn, const QString& username, const QString& displayName, bool) {
+        if (loggedIn && !username.isEmpty()) {
+            auto& s = AppSettings::instance();
+            if (s.hasServiceAccountSession() && (s.serviceAccountUsername() != username || s.serviceAccountDisplayName() != displayName)) {
+                s.setServiceAccountSession(s.serviceAccountToken(), username, displayName);
+            }
+        }
+        refreshAccountEntryUi();
+    });
+    connect(m_rendezvous, &RendezvousClient::accountSessionInvalidated, this, [this](const QString& reason) {
+        AppSettings::instance().clearServiceAccountSession();
+        refreshAccountEntryUi();
+        FluentToast::showMessage(this, reason.isEmpty() ? QStringLiteral("账号登录状态已失效，请重新登录") : reason, FluentToast::Warning, 3600);
     });
 
     auto& cfg = AppSettings::instance();
@@ -113,6 +140,7 @@ MainWindow::MainWindow(QWidget* parent) : FluentWindow(QStringLiteral("Nyan-Desk
     });
     connect(&cfg, &AppSettings::connectionsChanged, this, &MainWindow::rebuildHistoryGrid);
     connect(&cfg, &AppSettings::tempPasswordChanged, this, &MainWindow::refreshHostInfoDisplay);
+    connect(&cfg, &AppSettings::accountSessionChanged, this, &MainWindow::refreshAccountEntryUi);
     connect(&cfg, &AppSettings::settingsChanged, this, [this]() {
         auto& s = AppSettings::instance();
         if (s.hostEnabled()) {
@@ -127,6 +155,7 @@ MainWindow::MainWindow(QWidget* parent) : FluentWindow(QStringLiteral("Nyan-Desk
         }
         applyServiceConfig();
         refreshHostInfoDisplay();
+        refreshAccountEntryUi();
     });
 
     if (cfg.hostEnabled()) {
@@ -141,6 +170,7 @@ MainWindow::MainWindow(QWidget* parent) : FluentWindow(QStringLiteral("Nyan-Desk
     applyServiceConfig();
 
     refreshHostInfoDisplay();
+    refreshAccountEntryUi();
     rebuildHistoryGrid();
     rebuildLanGrid();
     rebuildSessionsList();
@@ -173,7 +203,7 @@ MainWindow::~MainWindow() {
 void MainWindow::applyServiceConfig() {
     if (!m_rendezvous) return;
     auto& cfg = AppSettings::instance();
-    if (cfg.serviceEnabled() && !cfg.serviceHost().isEmpty()) {
+    if (cfg.hasRelayServiceConfigured()) {
         m_rendezvous->configure(cfg.serviceHost(),
                                 cfg.serviceSignalPort(),
                                 cfg.serviceSignalPort(),
@@ -181,10 +211,93 @@ void MainWindow::applyServiceConfig() {
                                 cfg.serviceRelayPort(),
                                 cfg.serviceAccessKey(),
                                 cfg.serviceUseTls(),
-                                cfg.serviceCertFingerprint());
+                                cfg.serviceCertFingerprint(),
+                                cfg.serviceAccountToken());
         m_rendezvous->start();
     } else {
         m_rendezvous->stop();
+    }
+}
+
+bool MainWindow::isAccountEntryVisible() const {
+    return m_accountTitleBtn && !m_accountTitleBtn->isHidden();
+}
+
+void MainWindow::refreshAccountEntryUi() {
+    auto& cfg = AppSettings::instance();
+    const bool showEntry = cfg.hasRelayServiceConfigured();
+    const bool loggedIn = showEntry && cfg.hasServiceAccountSession() && !cfg.serviceAccountUsername().isEmpty();
+    const bool authRequired = m_rendezvous && m_rendezvous->isAccountAuthRequired();
+
+    const QString displayName = cfg.serviceAccountDisplayName().isEmpty()
+                                    ? cfg.serviceAccountUsername()
+                                    : cfg.serviceAccountDisplayName();
+
+    if (m_accountTitleBtn) {
+        m_accountTitleBtn->setVisible(showEntry);
+        if (loggedIn) {
+            m_accountTitleBtn->setText(displayName);
+            m_accountTitleBtn->setVariant(FluentButton::Subtle);
+            m_accountTitleBtn->setToolTip(QStringLiteral("已登录普通成员 @%1（点击管理或退出）").arg(cfg.serviceAccountUsername()));
+        } else {
+            m_accountTitleBtn->setText(authRequired ? QStringLiteral("需登录成员账号") : QStringLiteral("登录账号"));
+            m_accountTitleBtn->setVariant(authRequired ? FluentButton::Primary : FluentButton::Subtle);
+            m_accountTitleBtn->setToolTip(QStringLiteral("使用普通成员账号登录中继服务"));
+        }
+    }
+
+    if (m_homeAccountBtn) {
+        m_homeAccountBtn->setVisible(showEntry);
+        if (loggedIn) {
+            m_homeAccountBtn->setText(QStringLiteral("@%1").arg(cfg.serviceAccountUsername()));
+            m_homeAccountBtn->setVariant(FluentButton::Subtle);
+        } else {
+            m_homeAccountBtn->setText(authRequired ? QStringLiteral("登录成员账号") : QStringLiteral("账号登录"));
+            m_homeAccountBtn->setVariant(authRequired ? FluentButton::Primary : FluentButton::Standard);
+        }
+    }
+
+    if (m_relayAccountRow) {
+        m_relayAccountRow->setVisible(showEntry);
+        if (loggedIn) {
+            m_relayAccountRow->setDescription(
+                QStringLiteral("已登录普通成员：%1 (@%2) · 本机设备已自动归属至该成员名下")
+                    .arg(displayName, cfg.serviceAccountUsername()));
+        } else if (authRequired) {
+            m_relayAccountRow->setDescription(
+                QStringLiteral("当前中继服务已开启强制账号认证，请登录普通成员账号（管理员仅限登录后台管理页）"));
+        } else {
+            m_relayAccountRow->setDescription(
+                QStringLiteral("未登录成员账号 · 登录后可将本机绑定至成员工作台（管理员仅限登录后台管理页）"));
+        }
+    }
+    if (m_relayAccountLoginBtn) {
+        m_relayAccountLoginBtn->setText(loggedIn ? QStringLiteral("账号管理") : QStringLiteral("登录账号"));
+        m_relayAccountLoginBtn->setVariant(loggedIn ? FluentButton::Standard : FluentButton::Primary);
+    }
+    if (m_relayAccountLogoutBtn) {
+        m_relayAccountLogoutBtn->setVisible(loggedIn);
+    }
+}
+
+void MainWindow::openAccountLoginDialog() {
+    auto& cfg = AppSettings::instance();
+    if (!cfg.hasRelayServiceConfigured()) {
+        FluentToast::showMessage(this, QStringLiteral("请先在设置中配置并启用中继服务"), FluentToast::Warning);
+        return;
+    }
+    AccountLoginDialog dlg(m_rendezvous, this);
+    if (dlg.exec() == QDialog::Accepted) {
+        refreshAccountEntryUi();
+        if (cfg.hasServiceAccountSession()) {
+            FluentToast::showMessage(
+                this,
+                QStringLiteral("已登录普通成员：%1 (@%2)")
+                    .arg(cfg.serviceAccountDisplayName(), cfg.serviceAccountUsername()),
+                FluentToast::Success);
+        }
+    } else {
+        refreshAccountEntryUi();
     }
 }
 
@@ -315,9 +428,15 @@ QWidget* MainWindow::buildHomePage() {
     secFooter->setSpacing(8);
     auto* secBadge = new FluentBadge(QStringLiteral("AES-256-GCM"), FluentBadge::Accent, hostCard);
     m_serviceStatusBadge = new FluentBadge(QStringLiteral("未启用中继服务"), FluentBadge::Neutral, hostCard);
+    m_homeAccountBtn = new FluentButton(QStringLiteral("账号登录"), FluentButton::Standard, hostCard);
+    m_homeAccountBtn->setCompact(true);
+    m_homeAccountBtn->setIconGlyph(FluentIcon::Person);
+    m_homeAccountBtn->setVisible(false);
+    connect(m_homeAccountBtn, &QAbstractButton::clicked, this, &MainWindow::openAccountLoginDialog);
     secFooter->addWidget(secBadge);
     secFooter->addWidget(m_serviceStatusBadge);
     secFooter->addStretch(1);
+    secFooter->addWidget(m_homeAccountBtn);
     hostLay->addLayout(secFooter);
 
     heroRow->addWidget(hostCard, 1);
@@ -707,6 +826,38 @@ QWidget* MainWindow::buildSettingsPage() {
         FluentToast::showMessage(this, QStringLiteral("已更新信令 TLS 证书指纹设置"), FluentToast::Success);
     });
     lay->addWidget(new FluentSettingRow(FluentIcon::Lock, QStringLiteral("信令 TLS 证书指纹固定 (Pinning)"), QStringLiteral("留空时允许自签证书；填写后将严格校验服务端证书指纹防劫持"), tlsFpEdit, inner));
+
+    // Member Account Row (ONLY visible when Relay Service is configured)
+    auto* acctBtns = new QWidget(inner);
+    auto* acctLay = new QHBoxLayout(acctBtns);
+    acctLay->setContentsMargins(0, 0, 0, 0);
+    acctLay->setSpacing(8);
+    m_relayAccountLoginBtn = new FluentButton(QStringLiteral("登录账号"), FluentButton::Primary, acctBtns);
+    m_relayAccountLoginBtn->setCompact(true);
+    m_relayAccountLoginBtn->setIconGlyph(FluentIcon::Person);
+    m_relayAccountLogoutBtn = new FluentButton(QStringLiteral("退出登录"), FluentButton::Subtle, acctBtns);
+    m_relayAccountLogoutBtn->setCompact(true);
+    m_relayAccountLogoutBtn->setVisible(false);
+    connect(m_relayAccountLoginBtn, &QAbstractButton::clicked, this, &MainWindow::openAccountLoginDialog);
+    connect(m_relayAccountLogoutBtn, &QAbstractButton::clicked, this, [this]() {
+        if (m_rendezvous) {
+            m_rendezvous->logoutAccount();
+        }
+        AppSettings::instance().clearServiceAccountSession();
+        refreshAccountEntryUi();
+        FluentToast::showMessage(this, QStringLiteral("已退出中继服务成员账号"), FluentToast::Info);
+    });
+    acctLay->addWidget(m_relayAccountLoginBtn);
+    acctLay->addWidget(m_relayAccountLogoutBtn);
+
+    m_relayAccountRow = new FluentSettingRow(
+        FluentIcon::Person,
+        QStringLiteral("中继服务成员账号"),
+        QStringLiteral("未登录成员账号"),
+        acctBtns,
+        inner);
+    m_relayAccountRow->setVisible(false);
+    lay->addWidget(m_relayAccountRow);
 
     lay->addStretch(1);
     return wrapInScrollPage(inner);

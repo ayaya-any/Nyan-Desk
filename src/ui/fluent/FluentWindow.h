@@ -21,6 +21,7 @@ public:
     void selectPage(int index);
 
     FluentBadge* titleStatusBadge() const { return m_statusBadge; }
+    void addTitleBarAction(QWidget* widget);
     void refreshWin11Backdrop();
 
 protected:
@@ -35,6 +36,7 @@ private:
     void applyThemeColors();
 
     QWidget* m_titleBar = nullptr;
+    QHBoxLayout* m_titleBarLayout = nullptr;
     QLabel* m_titleLabel = nullptr;
     FluentBadge* m_statusBadge = nullptr;
     FluentButton* m_themeBtn = nullptr;

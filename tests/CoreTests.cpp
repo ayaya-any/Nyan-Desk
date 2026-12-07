@@ -759,6 +759,133 @@ private slots:
         QVERIFY(!pinnedBad.isRegistered());
         pinnedBad.stop();
     }
+
+    void testAccountEntryVisibilityFollowsRelayConfig() {
+        auto& cfg = AppSettings::instance();
+        const bool origEnabled = cfg.serviceEnabled();
+        const QString origHost = cfg.serviceHost();
+        auto restore = qScopeGuard([&]() {
+            cfg.setServiceEnabled(origEnabled);
+            cfg.setServiceHost(origHost);
+        });
+
+        cfg.setServiceEnabled(false);
+        cfg.setServiceHost(QStringLiteral("127.0.0.1"));
+
+        ui::MainWindow win;
+        // 1. Relay service disabled -> account entry MUST be hidden
+        QVERIFY(!win.isAccountEntryVisible());
+
+        // 2. Relay service enabled but host empty -> MUST stay hidden
+        cfg.setServiceHost(QString());
+        cfg.setServiceEnabled(true);
+        QVERIFY(!win.isAccountEntryVisible());
+
+        // 3. Relay service enabled AND host configured -> account entry MUST be visible
+        cfg.setServiceHost(QStringLiteral("127.0.0.1"));
+        QVERIFY(win.isAccountEntryVisible());
+
+        // 4. Disable relay service again -> account entry MUST hide immediately
+        cfg.setServiceEnabled(false);
+        QVERIFY(!win.isAccountEntryVisible());
+    }
+
+    void testLiveRustServiceAccountLoginEnforcement() {
+        const QString rustExe = QStringLiteral("E:/Tools/Nyan-Desk/Nyan-Desk-Service/target/release/nyan-desk-service.exe");
+        if (!QFile::exists(rustExe)) {
+            QSKIP("Nyan-Desk-Service release binary not found");
+        }
+
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        const QString accountsPath = tempDir.filePath(QStringLiteral("accounts.json"));
+        const uint16_t sigPort = 29728;
+        const uint16_t stun2Port = 29729;
+        const uint16_t relayPort = 29730;
+        const uint16_t adminPort = 29731;
+
+        QProcess serviceProc;
+        serviceProc.start(rustExe, {
+            QStringLiteral("--bind-addr"), QStringLiteral("127.0.0.1"),
+            QStringLiteral("--signal-port"), QString::number(sigPort),
+            QStringLiteral("--stun-primary-port"), QString::number(sigPort),
+            QStringLiteral("--stun-secondary-port"), QString::number(stun2Port),
+            QStringLiteral("--relay-port"), QString::number(relayPort),
+            QStringLiteral("--metrics-bind"), QStringLiteral("127.0.0.1:%1").arg(adminPort),
+            QStringLiteral("--accounts-file"), accountsPath,
+            QStringLiteral("--admin-username"), QStringLiteral("rootadmin"),
+            QStringLiteral("--admin-password"), QStringLiteral("AdminPass123"),
+            QStringLiteral("--require-account-auth")
+        });
+        QVERIFY2(serviceProc.waitForStarted(3000), "Failed to launch Rust nyan-desk-service.exe");
+        auto stopService = qScopeGuard([&serviceProc]() {
+            serviceProc.kill();
+            serviceProc.waitForFinished(2000);
+        });
+        QTest::qWait(400);
+
+        auto httpJson = [adminPort](const QByteArray& method,
+                                    const QByteArray& path,
+                                    const QByteArray& bearer,
+                                    const QByteArray& body) -> QByteArray {
+            QTcpSocket s;
+            s.connectToHost(QStringLiteral("127.0.0.1"), adminPort);
+            if (!s.waitForConnected(2000)) return {};
+            QByteArray req = method + " " + path + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n";
+            if (!bearer.isEmpty()) req += "Authorization: Bearer " + bearer + "\r\n";
+            if (!body.isEmpty()) {
+                req += "Content-Type: application/json\r\nContent-Length: " + QByteArray::number(body.size()) + "\r\n\r\n" + body;
+            } else {
+                req += "\r\n";
+            }
+            s.write(req);
+            s.flush();
+            QByteArray raw;
+            while (s.waitForReadyRead(2000)) {
+                raw += s.readAll();
+            }
+            const int idx = raw.indexOf("\r\n\r\n");
+            return idx >= 0 ? raw.mid(idx + 4) : raw;
+        };
+
+        // Admin logs in via Web API and creates member 'alice'
+        const QByteArray loginResp = httpJson("POST", "/api/admin/auth/login", {},
+                                              R"({"username":"rootadmin","password":"AdminPass123"})");
+        const QJsonObject loginObj = QJsonDocument::fromJson(loginResp).object();
+        const QByteArray adminToken = loginObj.value(QStringLiteral("token")).toString().toUtf8();
+        QVERIFY2(!adminToken.isEmpty(), qPrintable(QString::fromUtf8(loginResp)));
+
+        const QByteArray createResp = httpJson("POST", "/api/admin/accounts", adminToken,
+                                               R"({"username":"alice","display_name":"爱丽丝","password":"AlicePass123","enabled":true})");
+        QVERIFY2(createResp.contains("\"ok\":true"), qPrintable(QString::fromUtf8(createResp)));
+
+        // 1. Anonymous RendezvousClient rejected when require_account_auth=true
+        RendezvousClient client;
+        client.setDeviceIdOverride(QStringLiteral("666111222"));
+        client.configure(QStringLiteral("127.0.0.1"), sigPort, sigPort, stun2Port, relayPort, {});
+        client.start();
+        QTRY_VERIFY_WITH_TIMEOUT(client.isAccountAuthRequired(), 4000);
+        QVERIFY(!client.isRegistered());
+
+        // 2. Admin account login on client MUST be rejected
+        QSignalSpy loginSpy(&client, &RendezvousClient::accountLoginResult);
+        client.loginAccount(QStringLiteral("rootadmin"), QStringLiteral("AdminPass123"));
+        QVERIFY2(loginSpy.wait(4000), "Expected AccountLoginAck for admin attempt");
+        QCOMPARE(loginSpy.last().at(0).toBool(), false);
+        QVERIFY(loginSpy.last().at(4).toString().contains(QStringLiteral("管理员")));
+        QVERIFY(!client.isRegistered());
+
+        // 3. Member account login on client MUST succeed and auto-register device
+        loginSpy.clear();
+        client.loginAccount(QStringLiteral("alice"), QStringLiteral("AlicePass123"));
+        QVERIFY2(loginSpy.wait(4000), "Expected AccountLoginAck for member alice");
+        QCOMPARE(loginSpy.last().at(0).toBool(), true);
+        QCOMPARE(loginSpy.last().at(1).toString(), QStringLiteral("alice"));
+        QTRY_VERIFY_WITH_TIMEOUT(client.isRegistered(), 4000);
+        QCOMPARE(client.loggedInUsername(), QStringLiteral("alice"));
+
+        client.stop();
+    }
 };
 
 QTEST_MAIN(CoreTests)

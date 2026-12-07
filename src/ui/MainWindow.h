@@ -19,6 +19,8 @@ public:
     explicit MainWindow(QWidget* parent = nullptr);
     ~MainWindow() override;
 
+    bool isAccountEntryVisible() const;
+
 protected:
     void closeEvent(QCloseEvent* event) override;
 
@@ -37,6 +39,8 @@ private:
     void setupTrayIcon();
 
     void refreshHostInfoDisplay();
+    void refreshAccountEntryUi();
+    void openAccountLoginDialog();
     void applyServiceConfig();
     void rebuildLanGrid();
     void rebuildHistoryGrid();
@@ -59,6 +63,8 @@ private:
     FluentToggleSwitch* m_hostSwitch = nullptr;
     FluentBadge* m_hostCardBadge = nullptr;
     FluentBadge* m_serviceStatusBadge = nullptr;
+    FluentButton* m_accountTitleBtn = nullptr;
+    FluentButton* m_homeAccountBtn = nullptr;
 
     FluentLineEdit* m_targetAddrEdit = nullptr;
     FluentLineEdit* m_targetPwdEdit = nullptr;
@@ -79,6 +85,9 @@ private:
 
     // Settings page widgets
     FluentSettingRow* m_unattendedRow = nullptr;
+    FluentSettingRow* m_relayAccountRow = nullptr;
+    FluentButton* m_relayAccountLoginBtn = nullptr;
+    FluentButton* m_relayAccountLogoutBtn = nullptr;
 };
 
 } // namespace nyandesk::ui

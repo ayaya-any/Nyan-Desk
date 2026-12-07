@@ -101,6 +101,8 @@ inline constexpr QChar Up            = QChar(0xE74A);
 inline constexpr QChar NewFolder     = QChar(0xE8F4);
 inline constexpr QChar Wifi          = QChar(0xE701);
 inline constexpr QChar Play          = QChar(0xE768);
+inline constexpr QChar Person        = QChar(0xE77B);
+inline constexpr QChar SignOut       = QChar(0xF3B1);
 } // namespace FluentIcon
 
 class FluentTheme : public QObject {

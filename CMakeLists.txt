@@ -136,6 +136,8 @@ set(NYANDESK_UI_SOURCES
     src/ui/fluent/FluentWindow.h
     src/ui/fluent/FluentWindow.cpp
 
+    src/ui/AccountLoginDialog.h
+    src/ui/AccountLoginDialog.cpp
     src/ui/ConnectionApprovalDialog.h
     src/ui/ConnectionApprovalDialog.cpp
     src/ui/FileTransferDialog.h

@@ -36,13 +36,21 @@ public:
                    uint16_t relayPort,
                    const QString& accessKey,
                    bool useTls = false,
-                   const QString& certFingerprint = {});
+                   const QString& certFingerprint = {},
+                   const QString& accountToken = {});
     void start();
     void stop();
     void setDeviceIdOverride(const QString& deviceId) { m_deviceIdOverride = deviceId; }
+    void setAccountToken(const QString& accountToken);
+    void loginAccount(const QString& username, const QString& password);
+    void logoutAccount();
 
     bool isRegistered() const { return m_registered; }
     bool isTlsEnabled() const { return m_useTls; }
+    bool isAccountLoggedIn() const { return !m_loggedInUsername.isEmpty(); }
+    bool isAccountAuthRequired() const { return m_accountAuthRequired; }
+    QString loggedInUsername() const { return m_loggedInUsername; }
+    QString loggedInDisplayName() const { return m_loggedInDisplayName; }
     QString peerTlsFingerprint() const { return m_peerTlsFingerprint; }
     QString statusText() const { return m_statusText; }
     QString publicUdpAddr() const { return m_publicUdpAddr; }
@@ -62,6 +70,16 @@ public:
 signals:
     void registrationChanged(bool registered, const QString& statusText, nyandesk::NatType natType);
     void connectFailed(const QString& targetDeviceId, const QString& error);
+    void accountLoginResult(bool ok,
+                            const QString& username,
+                            const QString& displayName,
+                            const QString& sessionToken,
+                            const QString& message);
+    void accountStateChanged(bool loggedIn,
+                             const QString& username,
+                             const QString& displayName,
+                             bool authRequired);
+    void accountSessionInvalidated(const QString& reason);
 
     // Host-side incoming connections delivered via P2P UDP punch or TCP Relay
     void incomingHostP2pChannel(nyandesk::ReliableUdpChannel* channel);
@@ -86,6 +104,7 @@ private slots:
 private:
     void connectSignalSocket();
     void sendRegistration();
+    void sendPendingAccountLogin();
     void sendSignalJson(const QJsonObject& obj);
     void handleServerSignal(const QJsonObject& obj);
     void ensureWarmUdpSocket();
@@ -112,6 +131,15 @@ private:
     QString m_certFingerprint;
     QString m_peerTlsFingerprint;
     QString m_deviceIdOverride;
+    QString m_accountToken;
+    QString m_loggedInUsername;
+    QString m_loggedInDisplayName;
+    bool m_accountAuthRequired = false;
+
+    bool m_hasPendingLogin = false;
+    QString m_pendingLoginUser;
+    QString m_pendingLoginPass;
+    QTimer* m_loginTimeoutTimer = nullptr;
 
     bool m_running = false;
     bool m_registered = false;

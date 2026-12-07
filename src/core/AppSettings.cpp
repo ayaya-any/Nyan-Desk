@@ -119,6 +119,9 @@ void AppSettings::load() {
     m_serviceUseTls = root.value(QStringLiteral("serviceUseTls")).toBool(false);
     m_serviceCertFingerprint = root.value(QStringLiteral("serviceCertFingerprint")).toString();
     m_preferP2pPunch = root.value(QStringLiteral("preferP2pPunch")).toBool(true);
+    m_serviceAccountToken = root.value(QStringLiteral("serviceAccountToken")).toString();
+    m_serviceAccountUsername = root.value(QStringLiteral("serviceAccountUsername")).toString();
+    m_serviceAccountDisplayName = root.value(QStringLiteral("serviceAccountDisplayName")).toString();
 
     const QByteArray idBlob = QByteArray::fromHex(root.value(QStringLiteral("identityKeyBlob")).toString().toLatin1());
     if (idBlob.isEmpty() || !m_identityKey.importPrivateBlob(idBlob)) {
@@ -185,6 +188,9 @@ void AppSettings::save() {
     root[QStringLiteral("serviceUseTls")] = m_serviceUseTls;
     root[QStringLiteral("serviceCertFingerprint")] = m_serviceCertFingerprint;
     root[QStringLiteral("preferP2pPunch")] = m_preferP2pPunch;
+    root[QStringLiteral("serviceAccountToken")] = m_serviceAccountToken;
+    root[QStringLiteral("serviceAccountUsername")] = m_serviceAccountUsername;
+    root[QStringLiteral("serviceAccountDisplayName")] = m_serviceAccountDisplayName;
     if (m_identityKey.isValid()) {
         root[QStringLiteral("identityKeyBlob")] = QString::fromLatin1(m_identityKey.exportPrivateBlob().toHex());
     }
@@ -339,14 +345,24 @@ void AppSettings::setServiceHost(const QString& host) {
     const QString trimmed = host.trimmed();
     if (m_serviceHost == trimmed) return;
     m_serviceHost = trimmed;
+    const bool cleared = !m_serviceAccountToken.isEmpty() || !m_serviceAccountUsername.isEmpty();
+    m_serviceAccountToken.clear();
+    m_serviceAccountUsername.clear();
+    m_serviceAccountDisplayName.clear();
     save();
+    if (cleared) emit accountSessionChanged();
     emit settingsChanged();
 }
 
 void AppSettings::setServiceSignalPort(uint16_t port) {
     if (m_serviceSignalPort == port || port == 0) return;
     m_serviceSignalPort = port;
+    const bool cleared = !m_serviceAccountToken.isEmpty() || !m_serviceAccountUsername.isEmpty();
+    m_serviceAccountToken.clear();
+    m_serviceAccountUsername.clear();
+    m_serviceAccountDisplayName.clear();
     save();
+    if (cleared) emit accountSessionChanged();
     emit settingsChanged();
 }
 
@@ -398,6 +414,31 @@ void AppSettings::setServiceCertFingerprint(const QString& fp) {
     m_serviceCertFingerprint = norm;
     save();
     emit settingsChanged();
+}
+
+void AppSettings::setServiceAccountSession(const QString& token, const QString& username, const QString& displayName) {
+    const QString t = token.trimmed();
+    const QString u = username.trimmed();
+    const QString d = displayName.trimmed().isEmpty() ? u : displayName.trimmed();
+    if (m_serviceAccountToken == t && m_serviceAccountUsername == u && m_serviceAccountDisplayName == d) {
+        return;
+    }
+    m_serviceAccountToken = t;
+    m_serviceAccountUsername = u;
+    m_serviceAccountDisplayName = d;
+    save();
+    emit accountSessionChanged();
+}
+
+void AppSettings::clearServiceAccountSession() {
+    if (m_serviceAccountToken.isEmpty() && m_serviceAccountUsername.isEmpty() && m_serviceAccountDisplayName.isEmpty()) {
+        return;
+    }
+    m_serviceAccountToken.clear();
+    m_serviceAccountUsername.clear();
+    m_serviceAccountDisplayName.clear();
+    save();
+    emit accountSessionChanged();
 }
 
 QString AppSettings::trustedHostFingerprint(const QString& remoteDeviceId) const {
