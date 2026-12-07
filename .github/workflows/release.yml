@@ -48,6 +48,7 @@ jobs:
           Write-Output "Resolved tag=$tag, full_version=$fullVersion, cmake_version=$baseVersion"
 
       - name: Install Qt 6 (MSVC 2022 x64)
+        id: install-qt
         uses: jurplel/install-qt-action@v4
         with:
           version: '6.8.3'
@@ -62,18 +63,55 @@ jobs:
         with:
           arch: amd64
 
+      - name: Ensure Ninja & resolve Qt root path
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          # 1. Resolve Qt root directory (install-qt-action@v4 exports QT_ROOT_DIR)
+          $qtRoot = $env:QT_ROOT_DIR
+          if ([string]::IsNullOrWhiteSpace($qtRoot)) {
+            $qtRoot = $env:Qt6_DIR
+          }
+          if ([string]::IsNullOrWhiteSpace($qtRoot) -or !(Test-Path $qtRoot)) {
+            $cfg = Get-ChildItem -Path "${{ github.workspace }}\qt" -Recurse -Filter "Qt6Config.cmake" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($cfg) {
+              $qtRoot = (Resolve-Path (Join-Path $cfg.DirectoryName "..\..\..")).Path
+            }
+          }
+          if ([string]::IsNullOrWhiteSpace($qtRoot) -or !(Test-Path $qtRoot)) {
+            throw "Failed to locate installed Qt 6 directory"
+          }
+          "NYAN_QT_ROOT=$qtRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Output "Resolved NYAN_QT_ROOT=$qtRoot"
+
+          # 2. Ensure Ninja is available in PATH
+          $ninjaCmd = Get-Command ninja -ErrorAction SilentlyContinue
+          if (-not $ninjaCmd) {
+            $vsNinja = Get-ChildItem -Path "C:\Program Files\Microsoft Visual Studio" -Recurse -Filter "ninja.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($vsNinja) {
+              $vsNinja.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+              Write-Output "Added Visual Studio bundled Ninja to PATH: $($vsNinja.DirectoryName)"
+            } else {
+              Write-Output "Ninja not found in PATH or VS installation; installing via Chocolatey..."
+              choco install ninja -y --no-progress
+            }
+          } else {
+            Write-Output "Using Ninja: $($ninjaCmd.Source)"
+          }
+
       - name: Configure CMake (Release)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $qtDir = $env:Qt6_DIR
-          if ([string]::IsNullOrWhiteSpace($qtDir)) {
-            throw "Qt6_DIR environment variable was not set by install-qt-action"
-          }
-          Write-Output "Using Qt6_DIR=$qtDir"
+          Write-Output "Using NYAN_QT_ROOT=$env:NYAN_QT_ROOT"
+          cmake --version
+          ninja --version
           cmake -S . -B build/release -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
-            -DCMAKE_PREFIX_PATH="$qtDir" `
+            -DCMAKE_C_COMPILER=cl `
+            -DCMAKE_CXX_COMPILER=cl `
+            -DCMAKE_PREFIX_PATH="$env:NYAN_QT_ROOT" `
             -DNYANDESK_VERSION="${{ steps.meta.outputs.base_version }}"
 
       - name: Build NyanDesk & NyanDeskTests
@@ -88,8 +126,8 @@ jobs:
           QT_QPA_PLATFORM: offscreen
         run: |
           $ErrorActionPreference = 'Stop'
-          $env:PATH = "$env:Qt6_DIR\bin;$env:PATH"
-          $env:QT_PLUGIN_PATH = "$env:Qt6_DIR\plugins"
+          $env:PATH = "$env:NYAN_QT_ROOT\bin;$env:PATH"
+          $env:QT_PLUGIN_PATH = "$env:NYAN_QT_ROOT\plugins"
           & build/release/NyanDeskTests.exe -o -,txt `
             testCryptoEcdhAndAesGcm `
             testEcdsaIdentityAndPbkdf2 `
@@ -116,11 +154,11 @@ jobs:
           Copy-Item "build/release/NyanDesk.exe" -Destination $stageDir
           Copy-Item "README.md" -Destination $stageDir
 
-          $windeployqt = Join-Path "$env:Qt6_DIR\bin" "windeployqt.exe"
+          $windeployqt = Join-Path "$env:NYAN_QT_ROOT\bin" "windeployqt.exe"
           & $windeployqt --release --no-translations --no-opengl-sw --compiler-runtime (Join-Path $stageDir "NyanDesk.exe")
 
           # Ensure Qt TLS Schannel plugin is deployed for TLS 1.3 signaling
-          $qtTlsDir = Join-Path "$env:Qt6_DIR\plugins" "tls"
+          $qtTlsDir = Join-Path "$env:NYAN_QT_ROOT\plugins" "tls"
           $dstTlsDir = Join-Path $stageDir "tls"
           if ((Test-Path $qtTlsDir) -and !(Test-Path $dstTlsDir)) {
             Copy-Item $qtTlsDir -Destination $dstTlsDir -Recurse
