@@ -115,7 +115,6 @@ void AppSettings::load() {
     m_serviceSignalPort = static_cast<uint16_t>(root.value(QStringLiteral("serviceSignalPort")).toInt(19528));
     m_serviceStunSecondaryPort = static_cast<uint16_t>(root.value(QStringLiteral("serviceStunSecondaryPort")).toInt(19529));
     m_serviceRelayPort = static_cast<uint16_t>(root.value(QStringLiteral("serviceRelayPort")).toInt(19530));
-    m_serviceAccessKey = root.value(QStringLiteral("serviceAccessKey")).toString();
     m_serviceUseTls = root.value(QStringLiteral("serviceUseTls")).toBool(false);
     m_serviceCertFingerprint = root.value(QStringLiteral("serviceCertFingerprint")).toString();
     m_preferP2pPunch = root.value(QStringLiteral("preferP2pPunch")).toBool(true);
@@ -184,7 +183,6 @@ void AppSettings::save() {
     root[QStringLiteral("serviceSignalPort")] = static_cast<int>(m_serviceSignalPort);
     root[QStringLiteral("serviceStunSecondaryPort")] = static_cast<int>(m_serviceStunSecondaryPort);
     root[QStringLiteral("serviceRelayPort")] = static_cast<int>(m_serviceRelayPort);
-    root[QStringLiteral("serviceAccessKey")] = m_serviceAccessKey;
     root[QStringLiteral("serviceUseTls")] = m_serviceUseTls;
     root[QStringLiteral("serviceCertFingerprint")] = m_serviceCertFingerprint;
     root[QStringLiteral("preferP2pPunch")] = m_preferP2pPunch;
@@ -376,13 +374,6 @@ void AppSettings::setServiceStunSecondaryPort(uint16_t port) {
 void AppSettings::setServiceRelayPort(uint16_t port) {
     if (m_serviceRelayPort == port || port == 0) return;
     m_serviceRelayPort = port;
-    save();
-    emit settingsChanged();
-}
-
-void AppSettings::setServiceAccessKey(const QString& key) {
-    if (m_serviceAccessKey == key) return;
-    m_serviceAccessKey = key;
     save();
     emit settingsChanged();
 }

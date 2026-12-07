@@ -130,9 +130,6 @@ public:
     uint16_t serviceRelayPort() const { return m_serviceRelayPort; }
     void setServiceRelayPort(uint16_t port);
 
-    QString serviceAccessKey() const { return m_serviceAccessKey; }
-    void setServiceAccessKey(const QString& key);
-
     bool serviceUseTls() const { return m_serviceUseTls; }
     void setServiceUseTls(bool enabled);
 
@@ -198,7 +195,6 @@ private:
     uint16_t m_serviceSignalPort = 19528;
     uint16_t m_serviceStunSecondaryPort = 19529;
     uint16_t m_serviceRelayPort = 19530;
-    QString m_serviceAccessKey;
     bool m_serviceUseTls = false;
     QString m_serviceCertFingerprint;
     bool m_preferP2pPunch = true;

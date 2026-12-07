@@ -611,16 +611,53 @@ private slots:
         peerB.closeChannel();
     }
 
+    static QByteArray testAdminHttpRequest(uint16_t adminPort,
+                                           bool useTls,
+                                           const QByteArray& method,
+                                           const QByteArray& path,
+                                           const QByteArray& bearer,
+                                           const QByteArray& body) {
+        QSslSocket s;
+        if (useTls) {
+            QObject::connect(&s, &QSslSocket::sslErrors, &s, [&s](const QList<QSslError>& errs) {
+                s.ignoreSslErrors(errs);
+            });
+            s.connectToHostEncrypted(QStringLiteral("127.0.0.1"), adminPort);
+            if (!s.waitForEncrypted(3000)) return {};
+        } else {
+            s.connectToHost(QStringLiteral("127.0.0.1"), adminPort);
+            if (!s.waitForConnected(2000)) return {};
+        }
+        QByteArray req = method + " " + path + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n";
+        if (!bearer.isEmpty()) req += "Authorization: Bearer " + bearer + "\r\n";
+        if (!body.isEmpty()) {
+            req += "Content-Type: application/json\r\nContent-Length: " + QByteArray::number(body.size()) + "\r\n\r\n" + body;
+        } else {
+            req += "\r\n";
+        }
+        s.write(req);
+        s.flush();
+        QByteArray raw;
+        while (s.waitForReadyRead(2000)) {
+            raw += s.readAll();
+        }
+        const int idx = raw.indexOf("\r\n\r\n");
+        return idx >= 0 ? raw.mid(idx + 4) : raw;
+    }
+
     void testLiveRustServiceP2pAndRelayEndToEnd() {
         const QString rustExe = QStringLiteral("E:/Tools/Nyan-Desk/Nyan-Desk-Service/target/release/nyan-desk-service.exe");
         if (!QFile::exists(rustExe)) {
             QSKIP("Nyan-Desk-Service release binary not found");
         }
 
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        const QString accountsPath = tempDir.filePath(QStringLiteral("accounts_e2e.json"));
         const uint16_t sigPort = 29528;
         const uint16_t stun2Port = 29529;
         const uint16_t relayPort = 29530;
-        const QString accessKey = QStringLiteral("nyan-e2e-key");
+        const uint16_t adminPort = 29531;
 
         QProcess serviceProc;
         serviceProc.start(rustExe, {
@@ -629,15 +666,25 @@ private slots:
             QStringLiteral("--stun-primary-port"), QString::number(sigPort),
             QStringLiteral("--stun-secondary-port"), QString::number(stun2Port),
             QStringLiteral("--relay-port"), QString::number(relayPort),
-            QStringLiteral("--metrics-bind"), QStringLiteral("0"),
-            QStringLiteral("--access-key"), accessKey
+            QStringLiteral("--metrics-bind"), QStringLiteral("127.0.0.1:%1").arg(adminPort),
+            QStringLiteral("--accounts-file"), accountsPath,
+            QStringLiteral("--admin-username"), QStringLiteral("rootadmin"),
+            QStringLiteral("--admin-password"), QStringLiteral("AdminPass123")
         });
         QVERIFY2(serviceProc.waitForStarted(3000), "Failed to launch Rust nyan-desk-service.exe");
         auto stopService = qScopeGuard([&serviceProc]() {
             serviceProc.kill();
             serviceProc.waitForFinished(2000);
         });
-        QTest::qWait(250);
+        QTest::qWait(350);
+
+        const QByteArray loginResp = testAdminHttpRequest(adminPort, false, "POST", "/api/admin/auth/login", {},
+                                                          R"({"username":"rootadmin","password":"AdminPass123"})");
+        const QByteArray adminToken = QJsonDocument::fromJson(loginResp).object().value(QStringLiteral("token")).toString().toUtf8();
+        QVERIFY(!adminToken.isEmpty());
+        QVERIFY(testAdminHttpRequest(adminPort, false, "POST", "/api/admin/accounts", adminToken,
+                                     R"({"username":"e2euser","display_name":"E2E","password":"MemberPass123","enabled":true})")
+                    .contains("\"ok\":true"));
 
         auto& cfg = AppSettings::instance();
         cfg.setHostEnabled(true);
@@ -648,16 +695,16 @@ private slots:
         RemoteHostServer hostServer;
         RendezvousClient hostRendezvous;
         hostRendezvous.setDeviceIdOverride(QStringLiteral("888111222"));
-        hostRendezvous.configure(QStringLiteral("127.0.0.1"), sigPort, sigPort, stun2Port, relayPort, accessKey);
+        hostRendezvous.configure(QStringLiteral("127.0.0.1"), sigPort, sigPort, stun2Port, relayPort);
         connect(&hostRendezvous, &RendezvousClient::incomingHostP2pChannel, &hostServer, &RemoteHostServer::attachIncomingP2pChannel);
         connect(&hostRendezvous, &RendezvousClient::incomingHostRelaySocket, &hostServer, &RemoteHostServer::attachIncomingRelaySocket);
 
         RendezvousClient clientRendezvous;
         clientRendezvous.setDeviceIdOverride(QStringLiteral("888333444"));
-        clientRendezvous.configure(QStringLiteral("127.0.0.1"), sigPort, sigPort, stun2Port, relayPort, accessKey);
+        clientRendezvous.configure(QStringLiteral("127.0.0.1"), sigPort, sigPort, stun2Port, relayPort);
 
-        hostRendezvous.start();
-        clientRendezvous.start();
+        hostRendezvous.loginAccount(QStringLiteral("e2euser"), QStringLiteral("MemberPass123"));
+        clientRendezvous.loginAccount(QStringLiteral("e2euser"), QStringLiteral("MemberPass123"));
 
         QTRY_VERIFY_WITH_TIMEOUT(hostRendezvous.isRegistered() && clientRendezvous.isRegistered(), 4000);
         QTRY_VERIFY_WITH_TIMEOUT(hostRendezvous.natType() == NatType::OpenOrCone && clientRendezvous.natType() == NatType::OpenOrCone, 3000);
@@ -710,9 +757,13 @@ private slots:
             QSKIP("Nyan-Desk-Service release binary not found");
         }
 
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        const QString accountsPath = tempDir.filePath(QStringLiteral("accounts_tls.json"));
         const uint16_t sigPort = 29628;
         const uint16_t stun2Port = 29629;
         const uint16_t relayPort = 29630;
+        const uint16_t adminPort = 29631;
 
         QProcess serviceProc;
         serviceProc.start(rustExe, {
@@ -721,7 +772,10 @@ private slots:
             QStringLiteral("--stun-primary-port"), QString::number(sigPort),
             QStringLiteral("--stun-secondary-port"), QString::number(stun2Port),
             QStringLiteral("--relay-port"), QString::number(relayPort),
-            QStringLiteral("--metrics-bind"), QStringLiteral("0"),
+            QStringLiteral("--metrics-bind"), QStringLiteral("127.0.0.1:%1").arg(adminPort),
+            QStringLiteral("--accounts-file"), accountsPath,
+            QStringLiteral("--admin-username"), QStringLiteral("rootadmin"),
+            QStringLiteral("--admin-password"), QStringLiteral("AdminPass123"),
             QStringLiteral("--tls-self-signed")
         });
         QVERIFY2(serviceProc.waitForStarted(3000), "Failed to launch TLS Rust nyan-desk-service.exe");
@@ -729,22 +783,34 @@ private slots:
             serviceProc.kill();
             serviceProc.waitForFinished(2000);
         });
-        QTest::qWait(350);
+        QTest::qWait(400);
 
-        // 1. Connect via TLS (unpinned self-signed allowed) -> obtain server cert SHA-256 fingerprint
+        const QByteArray loginResp = testAdminHttpRequest(adminPort, true, "POST", "/api/admin/auth/login", {},
+                                                          R"({"username":"rootadmin","password":"AdminPass123"})");
+        const QByteArray adminToken = QJsonDocument::fromJson(loginResp).object().value(QStringLiteral("token")).toString().toUtf8();
+        QVERIFY2(!adminToken.isEmpty(), qPrintable(QString::fromUtf8(loginResp)));
+        QVERIFY(testAdminHttpRequest(adminPort, true, "POST", "/api/admin/accounts", adminToken,
+                                     R"({"username":"tlsuser","display_name":"TLS","password":"MemberPass123","enabled":true})")
+                    .contains("\"ok\":true"));
+
+        // 1. Connect via TLS (unpinned self-signed allowed) -> log in member & obtain server cert SHA-256 fingerprint
         RendezvousClient tlsClient;
         tlsClient.setDeviceIdOverride(QStringLiteral("777111222"));
-        tlsClient.configure(QStringLiteral("127.0.0.1"), sigPort, sigPort, stun2Port, relayPort, {}, true, {});
-        tlsClient.start();
+        tlsClient.configure(QStringLiteral("127.0.0.1"), sigPort, sigPort, stun2Port, relayPort, true, {});
+        QSignalSpy tokSpy(&tlsClient, &RendezvousClient::accountLoginResult);
+        tlsClient.loginAccount(QStringLiteral("tlsuser"), QStringLiteral("MemberPass123"));
+        QVERIFY2(tokSpy.wait(5000), "TLS member login failed");
+        QCOMPARE(tokSpy.last().at(0).toBool(), true);
+        const QString memberToken = tokSpy.last().at(3).toString();
         QTRY_VERIFY_WITH_TIMEOUT(tlsClient.isRegistered(), 5000);
         const QString serverFp = tlsClient.peerTlsFingerprint();
         QVERIFY2(serverFp.size() > 40, qPrintable(QStringLiteral("Expected SHA-256 TLS cert fingerprint, got: %1").arg(serverFp)));
         tlsClient.stop();
 
-        // 2. Connect with exact pinned SHA-256 fingerprint -> MUST succeed
+        // 2. Connect with exact pinned SHA-256 fingerprint + member token -> MUST succeed
         RendezvousClient pinnedOk;
         pinnedOk.setDeviceIdOverride(QStringLiteral("777333444"));
-        pinnedOk.configure(QStringLiteral("127.0.0.1"), sigPort, sigPort, stun2Port, relayPort, {}, true, serverFp);
+        pinnedOk.configure(QStringLiteral("127.0.0.1"), sigPort, sigPort, stun2Port, relayPort, true, serverFp, memberToken);
         pinnedOk.start();
         QTRY_VERIFY_WITH_TIMEOUT(pinnedOk.isRegistered(), 5000);
         pinnedOk.stop();
@@ -752,8 +818,9 @@ private slots:
         // 3. Connect with wrong pinned SHA-256 fingerprint -> MUST be rejected
         RendezvousClient pinnedBad;
         pinnedBad.setDeviceIdOverride(QStringLiteral("777555666"));
-        pinnedBad.configure(QStringLiteral("127.0.0.1"), sigPort, sigPort, stun2Port, relayPort, {}, true,
-                            QStringLiteral("00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00"));
+        pinnedBad.configure(QStringLiteral("127.0.0.1"), sigPort, sigPort, stun2Port, relayPort, true,
+                            QStringLiteral("00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00"),
+                            memberToken);
         pinnedBad.start();
         QTest::qWait(800);
         QVERIFY(!pinnedBad.isRegistered());
@@ -814,8 +881,7 @@ private slots:
             QStringLiteral("--metrics-bind"), QStringLiteral("127.0.0.1:%1").arg(adminPort),
             QStringLiteral("--accounts-file"), accountsPath,
             QStringLiteral("--admin-username"), QStringLiteral("rootadmin"),
-            QStringLiteral("--admin-password"), QStringLiteral("AdminPass123"),
-            QStringLiteral("--require-account-auth")
+            QStringLiteral("--admin-password"), QStringLiteral("AdminPass123")
         });
         QVERIFY2(serviceProc.waitForStarted(3000), "Failed to launch Rust nyan-desk-service.exe");
         auto stopService = qScopeGuard([&serviceProc]() {
@@ -824,48 +890,24 @@ private slots:
         });
         QTest::qWait(400);
 
-        auto httpJson = [adminPort](const QByteArray& method,
-                                    const QByteArray& path,
-                                    const QByteArray& bearer,
-                                    const QByteArray& body) -> QByteArray {
-            QTcpSocket s;
-            s.connectToHost(QStringLiteral("127.0.0.1"), adminPort);
-            if (!s.waitForConnected(2000)) return {};
-            QByteArray req = method + " " + path + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n";
-            if (!bearer.isEmpty()) req += "Authorization: Bearer " + bearer + "\r\n";
-            if (!body.isEmpty()) {
-                req += "Content-Type: application/json\r\nContent-Length: " + QByteArray::number(body.size()) + "\r\n\r\n" + body;
-            } else {
-                req += "\r\n";
-            }
-            s.write(req);
-            s.flush();
-            QByteArray raw;
-            while (s.waitForReadyRead(2000)) {
-                raw += s.readAll();
-            }
-            const int idx = raw.indexOf("\r\n\r\n");
-            return idx >= 0 ? raw.mid(idx + 4) : raw;
-        };
-
         // Admin logs in via Web API and creates member 'alice'
-        const QByteArray loginResp = httpJson("POST", "/api/admin/auth/login", {},
-                                              R"({"username":"rootadmin","password":"AdminPass123"})");
+        const QByteArray loginResp = testAdminHttpRequest(adminPort, false, "POST", "/api/admin/auth/login", {},
+                                                          R"({"username":"rootadmin","password":"AdminPass123"})");
         const QJsonObject loginObj = QJsonDocument::fromJson(loginResp).object();
         const QByteArray adminToken = loginObj.value(QStringLiteral("token")).toString().toUtf8();
         QVERIFY2(!adminToken.isEmpty(), qPrintable(QString::fromUtf8(loginResp)));
 
-        const QByteArray createResp = httpJson("POST", "/api/admin/accounts", adminToken,
-                                               R"({"username":"alice","display_name":"爱丽丝","password":"AlicePass123","enabled":true})");
+        const QByteArray createResp = testAdminHttpRequest(adminPort, false, "POST", "/api/admin/accounts", adminToken,
+                                                           R"({"username":"alice","display_name":"爱丽丝","password":"AlicePass123","enabled":true})");
         QVERIFY2(createResp.contains("\"ok\":true"), qPrintable(QString::fromUtf8(createResp)));
 
-        // 1. Anonymous RendezvousClient rejected when require_account_auth=true
+        // 1. Client without login stays unregistered and prompts to sign in
         RendezvousClient client;
         client.setDeviceIdOverride(QStringLiteral("666111222"));
-        client.configure(QStringLiteral("127.0.0.1"), sigPort, sigPort, stun2Port, relayPort, {});
+        client.configure(QStringLiteral("127.0.0.1"), sigPort, sigPort, stun2Port, relayPort);
         client.start();
-        QTRY_VERIFY_WITH_TIMEOUT(client.isAccountAuthRequired(), 4000);
         QVERIFY(!client.isRegistered());
+        QVERIFY(client.statusText().contains(QStringLiteral("登录")));
 
         // 2. Admin account login on client MUST be rejected
         QSignalSpy loginSpy(&client, &RendezvousClient::accountLoginResult);

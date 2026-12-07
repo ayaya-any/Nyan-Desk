@@ -85,7 +85,6 @@ void RendezvousClient::configure(const QString& serverHost,
                                  uint16_t stunPrimaryPort,
                                  uint16_t stunSecondaryPort,
                                  uint16_t relayPort,
-                                 const QString& accessKey,
                                  bool useTls,
                                  const QString& certFingerprint,
                                  const QString& accountToken) {
@@ -94,7 +93,6 @@ void RendezvousClient::configure(const QString& serverHost,
     m_stunPrimaryPort = stunPrimaryPort;
     m_stunSecondaryPort = stunSecondaryPort;
     m_relayPort = relayPort;
-    m_accessKey = accessKey;
     m_useTls = useTls;
     m_certFingerprint = normalizeFingerprint(certFingerprint);
     m_accountToken = accountToken.trimmed();
@@ -132,11 +130,9 @@ void RendezvousClient::loginAccount(const QString& username, const QString& pass
     if (readyToSend) {
         sendPendingAccountLogin();
     } else {
-        m_running = true;
         if (m_signalSocket->state() == QAbstractSocket::UnconnectedState) {
             connectSignalSocket();
         }
-        m_reconnectTimer->start();
     }
 }
 
@@ -146,9 +142,6 @@ void RendezvousClient::sendPendingAccountLogin() {
     req[QStringLiteral("type")] = QStringLiteral("account_login");
     req[QStringLiteral("username")] = m_pendingLoginUser;
     req[QStringLiteral("password")] = m_pendingLoginPass;
-    if (!m_accessKey.isEmpty()) {
-        req[QStringLiteral("access_key_hash")] = hashAccessKey(m_accessKey);
-    }
     sendSignalJson(req);
 }
 
@@ -157,6 +150,10 @@ void RendezvousClient::logoutAccount() {
     m_accountToken.clear();
     m_loggedInUsername.clear();
     m_loggedInDisplayName.clear();
+    m_running = false;
+    m_registered = false;
+    m_reconnectTimer->stop();
+    m_heartbeatTimer->stop();
 
     const bool readyToSend = m_signalSocket
                              && m_signalSocket->state() == QAbstractSocket::ConnectedState
@@ -168,20 +165,14 @@ void RendezvousClient::logoutAccount() {
             req[QStringLiteral("account_token")] = prevTok;
         }
         sendSignalJson(req);
+        m_signalSocket->disconnectFromHost();
+    } else if (m_signalSocket && m_signalSocket->state() != QAbstractSocket::UnconnectedState) {
+        m_signalSocket->abort();
     }
 
-    emit accountStateChanged(false, {}, {}, m_accountAuthRequired);
-    if (m_accountAuthRequired) {
-        m_registered = false;
-        m_statusText = QStringLiteral("已退出账号（服务端要求登录普通成员账号）");
-        emit registrationChanged(false, m_statusText, m_natType);
-    }
-}
-
-QString RendezvousClient::hashAccessKey(const QString& accessKey) {
-    if (accessKey.isEmpty()) return {};
-    QByteArray input = QByteArrayLiteral("NyanDesk-Service-Key-v1:") + accessKey.toUtf8();
-    return QString::fromLatin1(crypto::sha256(input).toHex());
+    m_statusText = QStringLiteral("已退出账号，请登录普通成员账号以连接中继服务");
+    emit accountStateChanged(false, {}, {});
+    emit registrationChanged(false, m_statusText, m_natType);
 }
 
 QByteArray RendezvousClient::buildRelayHandshake(bool isClientRole, const QString& sessionToken) {
@@ -227,6 +218,12 @@ void RendezvousClient::start() {
         return;
     }
 
+    if (m_accountToken.isEmpty()) {
+        m_statusText = QStringLiteral("请登录普通成员账号以连接中继服务");
+        emit registrationChanged(false, m_statusText, m_natType);
+        return;
+    }
+
     m_running = true;
     ensureWarmUdpSocket();
     m_statusText = QStringLiteral("正在%1连接服务 %2:%3 ...")
@@ -250,7 +247,6 @@ void RendezvousClient::stop() {
     m_pendingLoginPass.clear();
     m_loggedInUsername.clear();
     m_loggedInDisplayName.clear();
-    m_accountAuthRequired = false;
     m_signalRecvBuf.clear();
 
     if (m_signalSocket && m_signalSocket->state() != QAbstractSocket::UnconnectedState) {
@@ -423,7 +419,7 @@ void RendezvousClient::onSignalConnected() {
                                     .arg(m_signalPort));
     if (m_hasPendingLogin) {
         sendPendingAccountLogin();
-    } else {
+    } else if (!m_accountToken.isEmpty()) {
         sendRegistration();
     }
 }
@@ -490,7 +486,7 @@ void RendezvousClient::onSignalEncrypted() {
                                     .arg(peerFp.left(23)));
     if (m_hasPendingLogin) {
         sendPendingAccountLogin();
-    } else {
+    } else if (!m_accountToken.isEmpty()) {
         sendRegistration();
     }
 }
@@ -517,9 +513,6 @@ void RendezvousClient::sendRegistration() {
         reg[QStringLiteral("public_udp_addr")] = m_publicUdpAddr;
     }
     reg[QStringLiteral("nat_type")] = natTypeToWire(m_natType);
-    if (!m_accessKey.isEmpty()) {
-        reg[QStringLiteral("access_key_hash")] = hashAccessKey(m_accessKey);
-    }
     if (!m_accountToken.isEmpty()) {
         reg[QStringLiteral("account_token")] = m_accountToken;
     }
@@ -566,29 +559,28 @@ void RendezvousClient::handleServerSignal(const QJsonObject& obj) {
             m_accountToken = tok;
             m_loggedInUsername = uname;
             m_loggedInDisplayName = dname;
+            m_running = true;
+            ensureWarmUdpSocket();
+            m_reconnectTimer->start();
             emit accountLoginResult(true, uname, dname, tok, QStringLiteral("普通成员账号登录成功"));
-            emit accountStateChanged(true, uname, dname, m_accountAuthRequired);
+            emit accountStateChanged(true, uname, dname);
             sendRegistration();
         } else {
             const QString err = obj.value(QStringLiteral("error")).toString(QStringLiteral("账号登录失败"));
             emit accountLoginResult(false, {}, {}, {}, err);
-            if (!m_registered) {
-                sendRegistration();
+            if (m_accountToken.isEmpty() && m_signalSocket && m_signalSocket->state() != QAbstractSocket::UnconnectedState) {
+                m_signalSocket->disconnectFromHost();
             }
         }
         return;
     }
 
     if (type == QStringLiteral("account_logout_ack")) {
-        if (!m_accountAuthRequired && m_running) {
-            sendRegistration();
-        }
         return;
     }
 
     if (type == QStringLiteral("register_ack")) {
         const bool ok = obj.value(QStringLiteral("ok")).toBool(false);
-        m_accountAuthRequired = obj.value(QStringLiteral("account_auth_required")).toBool(false);
         const bool accountInvalid = obj.value(QStringLiteral("account_invalid")).toBool(false);
 
         if (ok) {
@@ -605,7 +597,7 @@ void RendezvousClient::handleServerSignal(const QJsonObject& obj) {
             const QString accDisplay = obj.value(QStringLiteral("account_display_name")).toString(accUser);
             m_loggedInUsername = accUser;
             m_loggedInDisplayName = accDisplay;
-            emit accountStateChanged(!accUser.isEmpty(), accUser, accDisplay, m_accountAuthRequired);
+            emit accountStateChanged(!accUser.isEmpty(), accUser, accDisplay);
 
             probeStun();
             m_heartbeatTimer->start();
@@ -620,13 +612,19 @@ void RendezvousClient::handleServerSignal(const QJsonObject& obj) {
             m_registered = false;
             m_statusText = obj.value(QStringLiteral("error")).toString(QStringLiteral("服务注册失败"));
             if (accountInvalid) {
+                m_running = false;
+                m_reconnectTimer->stop();
+                m_heartbeatTimer->stop();
                 m_accountToken.clear();
                 m_loggedInUsername.clear();
                 m_loggedInDisplayName.clear();
+                if (m_signalSocket && m_signalSocket->state() != QAbstractSocket::UnconnectedState) {
+                    m_signalSocket->disconnectFromHost();
+                }
                 emit accountSessionInvalidated(m_statusText);
-                emit accountStateChanged(false, {}, {}, m_accountAuthRequired);
+                emit accountStateChanged(false, {}, {});
             } else {
-                emit accountStateChanged(!m_loggedInUsername.isEmpty(), m_loggedInUsername, m_loggedInDisplayName, m_accountAuthRequired);
+                emit accountStateChanged(!m_loggedInUsername.isEmpty(), m_loggedInUsername, m_loggedInDisplayName);
             }
             emit registrationChanged(false, m_statusText, m_natType);
         }
@@ -848,9 +846,6 @@ void RendezvousClient::onSignalDisconnected() {
 }
 
 void RendezvousClient::onSignalError(QAbstractSocket::SocketError) {
-    if (!m_running) return;
-    m_registered = false;
-    m_statusText = QStringLiteral("服务离线: %1").arg(m_signalSocket->errorString());
     if (m_hasPendingLogin) {
         if (m_loginTimeoutTimer) m_loginTimeoutTimer->stop();
         m_hasPendingLogin = false;
@@ -858,11 +853,14 @@ void RendezvousClient::onSignalError(QAbstractSocket::SocketError) {
         m_pendingLoginPass.clear();
         emit accountLoginResult(false, {}, {}, {}, QStringLiteral("无法连接中继服务器: %1").arg(m_signalSocket->errorString()));
     }
+    if (!m_running) return;
+    m_registered = false;
+    m_statusText = QStringLiteral("服务离线: %1").arg(m_signalSocket->errorString());
     emit registrationChanged(false, m_statusText, m_natType);
 }
 
 void RendezvousClient::onReconnectTick() {
-    if (!m_running || m_serverHost.isEmpty()) return;
+    if (!m_running || m_serverHost.isEmpty() || m_accountToken.isEmpty()) return;
     if (m_signalSocket->state() == QAbstractSocket::UnconnectedState) {
         connectSignalSocket();
     }

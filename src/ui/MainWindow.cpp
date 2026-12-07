@@ -112,14 +112,14 @@ MainWindow::MainWindow(QWidget* parent) : FluentWindow(QStringLiteral("Nyan-Desk
     connect(m_rendezvous, &RendezvousClient::registrationChanged, this, [this](bool registered, const QString& status, NatType) {
         if (!m_serviceStatusBadge) return;
         m_serviceStatusBadge->setText(status);
-        const bool needAccount = !registered && m_rendezvous && m_rendezvous->isAccountAuthRequired()
-                                 && !AppSettings::instance().hasServiceAccountSession();
+        const auto& s = AppSettings::instance();
+        const bool needAccount = !registered && s.hasRelayServiceConfigured() && !s.hasServiceAccountSession();
         m_serviceStatusBadge->setTone(registered ? FluentBadge::Success
                                                  : (needAccount ? FluentBadge::Warning : FluentBadge::Neutral));
         m_serviceStatusBadge->setShowDot(registered || needAccount);
         refreshAccountEntryUi();
     });
-    connect(m_rendezvous, &RendezvousClient::accountStateChanged, this, [this](bool loggedIn, const QString& username, const QString& displayName, bool) {
+    connect(m_rendezvous, &RendezvousClient::accountStateChanged, this, [this](bool loggedIn, const QString& username, const QString& displayName) {
         if (loggedIn && !username.isEmpty()) {
             auto& s = AppSettings::instance();
             if (s.hasServiceAccountSession() && (s.serviceAccountUsername() != username || s.serviceAccountDisplayName() != displayName)) {
@@ -209,7 +209,6 @@ void MainWindow::applyServiceConfig() {
                                 cfg.serviceSignalPort(),
                                 cfg.serviceStunSecondaryPort(),
                                 cfg.serviceRelayPort(),
-                                cfg.serviceAccessKey(),
                                 cfg.serviceUseTls(),
                                 cfg.serviceCertFingerprint(),
                                 cfg.serviceAccountToken());
@@ -227,7 +226,6 @@ void MainWindow::refreshAccountEntryUi() {
     auto& cfg = AppSettings::instance();
     const bool showEntry = cfg.hasRelayServiceConfigured();
     const bool loggedIn = showEntry && cfg.hasServiceAccountSession() && !cfg.serviceAccountUsername().isEmpty();
-    const bool authRequired = m_rendezvous && m_rendezvous->isAccountAuthRequired();
 
     const QString displayName = cfg.serviceAccountDisplayName().isEmpty()
                                     ? cfg.serviceAccountUsername()
@@ -240,9 +238,9 @@ void MainWindow::refreshAccountEntryUi() {
             m_accountTitleBtn->setVariant(FluentButton::Subtle);
             m_accountTitleBtn->setToolTip(QStringLiteral("已登录普通成员 @%1（点击管理或退出）").arg(cfg.serviceAccountUsername()));
         } else {
-            m_accountTitleBtn->setText(authRequired ? QStringLiteral("需登录成员账号") : QStringLiteral("登录账号"));
-            m_accountTitleBtn->setVariant(authRequired ? FluentButton::Primary : FluentButton::Subtle);
-            m_accountTitleBtn->setToolTip(QStringLiteral("使用普通成员账号登录中继服务"));
+            m_accountTitleBtn->setText(QStringLiteral("登录成员账号"));
+            m_accountTitleBtn->setVariant(FluentButton::Primary);
+            m_accountTitleBtn->setToolTip(QStringLiteral("连接中继服务器必须先登录普通成员账号"));
         }
     }
 
@@ -252,8 +250,8 @@ void MainWindow::refreshAccountEntryUi() {
             m_homeAccountBtn->setText(QStringLiteral("@%1").arg(cfg.serviceAccountUsername()));
             m_homeAccountBtn->setVariant(FluentButton::Subtle);
         } else {
-            m_homeAccountBtn->setText(authRequired ? QStringLiteral("登录成员账号") : QStringLiteral("账号登录"));
-            m_homeAccountBtn->setVariant(authRequired ? FluentButton::Primary : FluentButton::Standard);
+            m_homeAccountBtn->setText(QStringLiteral("登录成员账号"));
+            m_homeAccountBtn->setVariant(FluentButton::Primary);
         }
     }
 
@@ -263,12 +261,9 @@ void MainWindow::refreshAccountEntryUi() {
             m_relayAccountRow->setDescription(
                 QStringLiteral("已登录普通成员：%1 (@%2) · 本机设备已自动归属至该成员名下")
                     .arg(displayName, cfg.serviceAccountUsername()));
-        } else if (authRequired) {
-            m_relayAccountRow->setDescription(
-                QStringLiteral("当前中继服务已开启强制账号认证，请登录普通成员账号（管理员仅限登录后台管理页）"));
         } else {
             m_relayAccountRow->setDescription(
-                QStringLiteral("未登录成员账号 · 登录后可将本机绑定至成员工作台（管理员仅限登录后台管理页）"));
+                QStringLiteral("连接中继服务器必须登录普通成员账号（管理员账号仅限登录后台管理页）"));
         }
     }
     if (m_relayAccountLoginBtn) {
@@ -792,16 +787,6 @@ QWidget* MainWindow::buildSettingsPage() {
     portsLay->addWidget(sigSpin);
     portsLay->addWidget(relaySpin);
     lay->addWidget(new FluentSettingRow(FluentIcon::Settings, QStringLiteral("服务端端口"), QStringLiteral("默认信令/主 STUN 为 19528（次 STUN 自动 +1），中继端口为 19530"), portsWidget, inner));
-
-    auto* keyEdit = new FluentLineEdit(inner);
-    keyEdit->setFixedWidth(220);
-    keyEdit->setPasswordToggleEnabled(true);
-    keyEdit->setText(cfg.serviceAccessKey());
-    keyEdit->setPlaceholderText(QStringLiteral("留空表示无访问密钥"));
-    connect(keyEdit, &QLineEdit::editingFinished, this, [keyEdit]() {
-        AppSettings::instance().setServiceAccessKey(keyEdit->text());
-    });
-    lay->addWidget(new FluentSettingRow(FluentIcon::Lock, QStringLiteral("服务访问密钥 (Access Key)"), QStringLiteral("与 Nyan-Desk-Service 的 --access-key 参数保持一致"), keyEdit, inner));
 
     auto* p2pSw = new FluentToggleSwitch(inner);
     p2pSw->setChecked(cfg.preferP2pPunch());

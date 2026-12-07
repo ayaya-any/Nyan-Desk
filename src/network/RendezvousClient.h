@@ -34,7 +34,6 @@ public:
                    uint16_t stunPrimaryPort,
                    uint16_t stunSecondaryPort,
                    uint16_t relayPort,
-                   const QString& accessKey,
                    bool useTls = false,
                    const QString& certFingerprint = {},
                    const QString& accountToken = {});
@@ -48,7 +47,6 @@ public:
     bool isRegistered() const { return m_registered; }
     bool isTlsEnabled() const { return m_useTls; }
     bool isAccountLoggedIn() const { return !m_loggedInUsername.isEmpty(); }
-    bool isAccountAuthRequired() const { return m_accountAuthRequired; }
     QString loggedInUsername() const { return m_loggedInUsername; }
     QString loggedInDisplayName() const { return m_loggedInDisplayName; }
     QString peerTlsFingerprint() const { return m_peerTlsFingerprint; }
@@ -65,7 +63,6 @@ public:
 
     // Builds the 40-byte NYRL binary handshake for the Rust relay server
     static QByteArray buildRelayHandshake(bool isClientRole, const QString& sessionToken);
-    static QString hashAccessKey(const QString& accessKey);
 
 signals:
     void registrationChanged(bool registered, const QString& statusText, nyandesk::NatType natType);
@@ -77,8 +74,7 @@ signals:
                             const QString& message);
     void accountStateChanged(bool loggedIn,
                              const QString& username,
-                             const QString& displayName,
-                             bool authRequired);
+                             const QString& displayName);
     void accountSessionInvalidated(const QString& reason);
 
     // Host-side incoming connections delivered via P2P UDP punch or TCP Relay
@@ -126,7 +122,6 @@ private:
     uint16_t m_stunPrimaryPort = 19528;
     uint16_t m_stunSecondaryPort = 19529;
     uint16_t m_relayPort = 19530;
-    QString m_accessKey;
     bool m_useTls = false;
     QString m_certFingerprint;
     QString m_peerTlsFingerprint;
@@ -134,7 +129,6 @@ private:
     QString m_accountToken;
     QString m_loggedInUsername;
     QString m_loggedInDisplayName;
-    bool m_accountAuthRequired = false;
 
     bool m_hasPendingLogin = false;
     QString m_pendingLoginUser;
