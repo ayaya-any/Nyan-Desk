@@ -22,6 +22,9 @@ QByteArray hashPassword(const QString& password, const QByteArray& salt);
 // Temporary session password KDF bound to host deviceId (resists offline dictionary attacks)
 QByteArray hashTempPassword(const QString& password, const QString& hostDeviceId);
 
+// Domain-separated SHA-256 digest of server-issued per-session same-account auth token
+QByteArray hashSameAccountToken(const QString& accountAuthToken);
+
 // Formats SHA-256 fingerprint of raw public key or certificate DER as "AA:BB:CC:..."
 QString formatSha256Fingerprint(const QByteArray& rawBytes);
 

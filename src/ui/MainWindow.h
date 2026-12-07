@@ -29,6 +29,7 @@ private slots:
     void onHostSessionsChanged();
     void onApprovalRequested(uint64_t sessionId, const QString& clientName, const QString& peerIp);
     void onLanPeersUpdated(const QVector<nyandesk::DiscoveredPeer>& peers);
+    void onAccountPeersUpdated(const QVector<nyandesk::AccountPeerInfo>& peers);
     void onConnectClicked();
 
 private:
@@ -42,6 +43,7 @@ private:
     void refreshAccountEntryUi();
     void openAccountLoginDialog();
     void applyServiceConfig();
+    void rebuildAccountPeersGrid();
     void rebuildLanGrid();
     void rebuildHistoryGrid();
     void rebuildSessionsList();
@@ -70,6 +72,11 @@ private:
     FluentLineEdit* m_targetPwdEdit = nullptr;
     FluentComboBox* m_quickCodecCombo = nullptr;
     FluentComboBox* m_quickQualityCombo = nullptr;
+
+    QWidget* m_accountPeersSection = nullptr;
+    QWidget* m_accountPeersContainer = nullptr;
+    QGridLayout* m_accountPeersGrid = nullptr;
+    QVector<AccountPeerInfo> m_accountPeers;
 
     QWidget* m_lanContainer = nullptr;
     QGridLayout* m_lanGrid = nullptr;

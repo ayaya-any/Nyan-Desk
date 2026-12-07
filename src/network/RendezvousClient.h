@@ -19,6 +19,16 @@ enum class NatType {
     Symmetric,
 };
 
+struct AccountPeerInfo {
+    QString deviceId;
+    QString hostName;
+    bool hostEnabled = false;
+    NatType natType = NatType::Unknown;
+    QString observedIp;
+    uint16_t tcpListenPort = 0;
+    int64_t connectedAtMs = 0;
+};
+
 // Persistent client for Rust Nyan-Desk-Service:
 // - Dual-port UDP STUN / NAT type probing (maintaining a warm dual-stack NAT-mapped QUdpSocket)
 // - Optional TLS 1.3 Signaling registration (with SHA-256 cert fingerprint pinning), heartbeat, and 9-digit Device ID rendezvous
@@ -54,9 +64,14 @@ public:
     QString publicUdpAddr() const { return m_publicUdpAddr; }
     NatType natType() const { return m_natType; }
     QString natTypeLabel() const;
+    QVector<AccountPeerInfo> accountPeers() const { return m_accountPeers; }
+    bool isSameAccountPeer(const QString& deviceId) const;
 
     // Controller calls this to initiate P2P hole punch / Relay connection to a 9-digit device ID
     void requestConnect(const QString& targetDeviceId, bool preferP2p);
+
+    // Explicitly refresh other online peers under the currently logged-in Member account
+    void requestAccountPeers();
 
     // Notify server of current host status changes immediately
     void sendHeartbeatNow();
@@ -76,15 +91,16 @@ signals:
                              const QString& username,
                              const QString& displayName);
     void accountSessionInvalidated(const QString& reason);
+    void accountPeersUpdated(const QVector<nyandesk::AccountPeerInfo>& peers);
 
     // Host-side incoming connections delivered via P2P UDP punch or TCP Relay
-    void incomingHostP2pChannel(nyandesk::ReliableUdpChannel* channel);
-    void incomingHostRelaySocket(QTcpSocket* socket);
+    void incomingHostP2pChannel(nyandesk::ReliableUdpChannel* channel, const QString& sameAccountAuthToken);
+    void incomingHostRelaySocket(QTcpSocket* socket, const QString& sameAccountAuthToken);
 
     // Client-side outgoing connections established via P2P UDP punch or TCP Relay
     void outgoingStatusUpdate(const QString& text);
-    void outgoingP2pConnected(const QString& sessionToken, nyandesk::ReliableUdpChannel* channel);
-    void outgoingRelayConnected(const QString& sessionToken, QTcpSocket* socket, const QString& reason);
+    void outgoingP2pConnected(const QString& sessionToken, nyandesk::ReliableUdpChannel* channel, const QString& sameAccountAuthToken);
+    void outgoingRelayConnected(const QString& sessionToken, QTcpSocket* socket, const QString& reason, const QString& sameAccountAuthToken);
 
 private slots:
     void onSignalConnected();
@@ -111,11 +127,15 @@ private:
                            bool isHostRole,
                            const QString& peerPublicUdp,
                            const QStringList& peerLocalUdps,
-                           int timeoutMs);
+                           int timeoutMs,
+                           const QString& sameAccountAuthToken);
     void startRelayPairing(const QString& sessionToken,
                            bool isHostRole,
                            uint16_t relayPort,
-                           const QString& reason);
+                           const QString& reason,
+                           const QString& sameAccountAuthToken);
+    void updateAccountPeersFromJson(const QJsonArray& arr);
+    void clearAccountPeers();
 
     QString m_serverHost;
     uint16_t m_signalPort = 19528;
@@ -158,6 +178,7 @@ private:
 
     // Active pending punch channels keyed by sessionToken
     QHash<QString, ReliableUdpChannel*> m_pendingPunches;
+    QVector<AccountPeerInfo> m_accountPeers;
 };
 
 } // namespace nyandesk

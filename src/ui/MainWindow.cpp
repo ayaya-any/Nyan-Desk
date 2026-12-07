@@ -78,6 +78,22 @@ QString formatTraffic(uint64_t bytes) {
     return QStringLiteral("%1 MB").arg(static_cast<double>(bytes) / (1024.0 * 1024.0), 0, 'f', 2);
 }
 
+QString formatDeviceIdDisplay(const QString& id) {
+    if (id.size() == 9) {
+        return QStringLiteral("%1 %2 %3").arg(id.mid(0, 3), id.mid(3, 3), id.mid(6, 3));
+    }
+    return id;
+}
+
+QString formatPeerNatLabel(NatType nat) {
+    switch (nat) {
+        case NatType::OpenOrCone: return QStringLiteral("P2P 打洞可用");
+        case NatType::Symmetric:  return QStringLiteral("中继模式");
+        case NatType::Unknown:
+        default:                  return QStringLiteral("在线");
+    }
+}
+
 } // namespace
 
 MainWindow::MainWindow(QWidget* parent) : FluentWindow(QStringLiteral("Nyan-Desk 远程桌面"), parent) {
@@ -109,6 +125,7 @@ MainWindow::MainWindow(QWidget* parent) : FluentWindow(QStringLiteral("Nyan-Desk
 
     connect(m_rendezvous, &RendezvousClient::incomingHostP2pChannel, m_hostServer, &RemoteHostServer::attachIncomingP2pChannel);
     connect(m_rendezvous, &RendezvousClient::incomingHostRelaySocket, m_hostServer, &RemoteHostServer::attachIncomingRelaySocket);
+    connect(m_rendezvous, &RendezvousClient::accountPeersUpdated, this, &MainWindow::onAccountPeersUpdated);
     connect(m_rendezvous, &RendezvousClient::registrationChanged, this, [this](bool registered, const QString& status, NatType) {
         if (!m_serviceStatusBadge) return;
         m_serviceStatusBadge->setText(status);
@@ -171,6 +188,7 @@ MainWindow::MainWindow(QWidget* parent) : FluentWindow(QStringLiteral("Nyan-Desk
 
     refreshHostInfoDisplay();
     refreshAccountEntryUi();
+    rebuildAccountPeersGrid();
     rebuildHistoryGrid();
     rebuildLanGrid();
     rebuildSessionsList();
@@ -272,6 +290,13 @@ void MainWindow::refreshAccountEntryUi() {
     }
     if (m_relayAccountLogoutBtn) {
         m_relayAccountLogoutBtn->setVisible(loggedIn);
+    }
+    if (m_accountPeersSection) {
+        m_accountPeersSection->setVisible(loggedIn);
+    }
+    if (!loggedIn && !m_accountPeers.isEmpty()) {
+        m_accountPeers.clear();
+        rebuildAccountPeersGrid();
     }
 }
 
@@ -462,9 +487,9 @@ QWidget* MainWindow::buildHomePage() {
     m_targetAddrEdit->setPlaceholderText(QStringLiteral("输入 9 位设备码（打洞/中继）或 192.168.1.100:19527（直连）"));
     connLay->addWidget(m_targetAddrEdit);
 
-    connLay->addWidget(makeSecondaryLabel(QStringLiteral("访问密码（临时密码或无人值守密码）"), connCard, true));
+    connLay->addWidget(makeSecondaryLabel(QStringLiteral("访问密码（同账号设备码可留空免密直连）"), connCard, true));
     m_targetPwdEdit = new FluentLineEdit(connCard);
-    m_targetPwdEdit->setPlaceholderText(QStringLiteral("输入远端 6 位临时密码或固定密码"));
+    m_targetPwdEdit->setPlaceholderText(QStringLiteral("输入远端 6 位临时密码或固定密码（同账号可留空）"));
     m_targetPwdEdit->setPasswordToggleEnabled(true);
     connLay->addWidget(m_targetPwdEdit);
 
@@ -497,6 +522,41 @@ QWidget* MainWindow::buildHomePage() {
 
     heroRow->addWidget(connCard, 1);
     lay->addLayout(heroRow);
+
+    // ---- Same-Account Online Devices Section (Passwordless Direct Connect) ----
+    m_accountPeersSection = new QWidget(inner);
+    auto* acctPeersSecLay = new QVBoxLayout(m_accountPeersSection);
+    acctPeersSecLay->setContentsMargins(0, 0, 0, 0);
+    acctPeersSecLay->setSpacing(10);
+
+    auto* acctPeersHeader = new QHBoxLayout();
+    acctPeersHeader->addWidget(makeSectionHeading(QStringLiteral("我的账号可用设备"), m_accountPeersSection));
+    auto* acctTrustBadge = new FluentBadge(QStringLiteral("同账号免密直连"), FluentBadge::Success, m_accountPeersSection);
+    acctTrustBadge->setShowDot(true);
+    acctPeersHeader->addWidget(acctTrustBadge);
+    acctPeersHeader->addStretch(1);
+    auto* refreshAcctPeersBtn = new FluentButton(QStringLiteral("刷新设备"), FluentButton::Standard, m_accountPeersSection);
+    refreshAcctPeersBtn->setCompact(true);
+    refreshAcctPeersBtn->setIconGlyph(FluentIcon::Refresh);
+    connect(refreshAcctPeersBtn, &QAbstractButton::clicked, this, [this]() {
+        if (m_rendezvous && m_rendezvous->isRegistered()) {
+            m_rendezvous->requestAccountPeers();
+            FluentToast::showMessage(this, QStringLiteral("已刷新当前账号下的在线设备列表"), FluentToast::Info, 1500);
+        } else {
+            FluentToast::showMessage(this, QStringLiteral("中继服务正在连接中，请稍候重试"), FluentToast::Warning, 1800);
+        }
+    });
+    acctPeersHeader->addWidget(refreshAcctPeersBtn);
+    acctPeersSecLay->addLayout(acctPeersHeader);
+
+    m_accountPeersContainer = new QWidget(m_accountPeersSection);
+    m_accountPeersGrid = new QGridLayout(m_accountPeersContainer);
+    m_accountPeersGrid->setContentsMargins(0, 0, 0, 0);
+    m_accountPeersGrid->setSpacing(12);
+    acctPeersSecLay->addWidget(m_accountPeersContainer);
+
+    m_accountPeersSection->setVisible(false);
+    lay->addWidget(m_accountPeersSection);
 
     // ---- LAN Discovery Section ----
     auto* lanHeader = new QHBoxLayout();
@@ -1005,6 +1065,89 @@ void MainWindow::onLanPeersUpdated(const QVector<DiscoveredPeer>& peers) {
     rebuildLanGrid();
 }
 
+void MainWindow::onAccountPeersUpdated(const QVector<AccountPeerInfo>& peers) {
+    m_accountPeers = peers;
+    rebuildAccountPeersGrid();
+}
+
+void MainWindow::rebuildAccountPeersGrid() {
+    if (!m_accountPeersGrid || !m_accountPeersContainer) return;
+    clearLayout(m_accountPeersGrid);
+
+    QVector<AccountPeerInfo> availablePeers;
+    int controllerOnlyCount = 0;
+    for (const auto& p : m_accountPeers) {
+        if (p.hostEnabled) {
+            availablePeers.push_back(p);
+        } else {
+            ++controllerOnlyCount;
+        }
+    }
+
+    if (availablePeers.isEmpty()) {
+        auto* emptyCard = new FluentCard(m_accountPeersContainer);
+        auto* l = new QHBoxLayout(emptyCard);
+        l->setContentsMargins(16, 14, 16, 14);
+        const QString msg = controllerOnlyCount > 0
+                                ? QStringLiteral("当前账号下暂无可被控的其他在线设备（另有 %1 台仅主控设备在线），请在目标电脑开启「允许控制本机」。").arg(controllerOnlyCount)
+                                : QStringLiteral("当前账号下暂无其他在线可用设备。在其他电脑登录同一成员账号并开启被控后，将自动出现在此处支持免密一键直连。");
+        l->addWidget(makeSecondaryLabel(msg, emptyCard));
+        m_accountPeersGrid->addWidget(emptyCard, 0, 0, 1, 2);
+        return;
+    }
+
+    int idx = 0;
+    for (const auto& peer : availablePeers) {
+        auto* card = new FluentCard(m_accountPeersContainer);
+        card->setClickable(true);
+        auto* cl = new QVBoxLayout(card);
+        cl->setContentsMargins(14, 12, 14, 12);
+        cl->setSpacing(6);
+
+        auto* top = new QHBoxLayout();
+        auto* nameLbl = new QLabel(peer.hostName.isEmpty() ? formatDeviceIdDisplay(peer.deviceId) : peer.hostName, card);
+        nameLbl->setFont(FluentTheme::bodyStrongFont());
+        nameLbl->setStyleSheet(QStringLiteral("color: %1;").arg(FluentTheme::instance().palette().textPrimary.name(QColor::HexArgb)));
+        top->addWidget(nameLbl, 1);
+
+        auto* badge = new FluentBadge(QStringLiteral("免密直连"), FluentBadge::Success, card);
+        badge->setShowDot(true);
+        top->addWidget(badge);
+        cl->addLayout(top);
+
+        auto* bottom = new QHBoxLayout();
+        bottom->addWidget(makeSecondaryLabel(QStringLiteral("设备码 %1 · %2")
+                                                 .arg(formatDeviceIdDisplay(peer.deviceId), formatPeerNatLabel(peer.natType)),
+                                             card,
+                                             true),
+                          1);
+        auto* connectNowBtn = new FluentButton(QStringLiteral("直连"), FluentButton::Primary, card);
+        connectNowBtn->setCompact(true);
+        connectNowBtn->setIconGlyph(FluentIcon::Play);
+        connect(connectNowBtn, &QAbstractButton::clicked, this, [this, peer]() {
+            launchRemoteSession(peer.deviceId, QString{});
+        });
+        bottom->addWidget(connectNowBtn);
+        cl->addLayout(bottom);
+
+        connect(card, &FluentCard::clicked, this, [this, peer]() {
+            launchRemoteSession(peer.deviceId, QString{});
+        });
+
+        m_accountPeersGrid->addWidget(card, idx / 2, idx % 2);
+        ++idx;
+    }
+
+    if (controllerOnlyCount > 0) {
+        const int nextRow = (idx + 1) / 2;
+        m_accountPeersGrid->addWidget(
+            makeSecondaryLabel(QStringLiteral("另有 %1 台登录同一账号的仅主控设备在线（未开启被控）").arg(controllerOnlyCount),
+                               m_accountPeersContainer,
+                               true),
+            nextRow, 0, 1, 2);
+    }
+}
+
 void MainWindow::rebuildLanGrid() {
     clearLayout(m_lanGrid);
     if (m_latestPeers.isEmpty()) {
@@ -1195,12 +1338,28 @@ void MainWindow::onConnectClicked() {
     const QString addr = m_targetAddrEdit->text().trimmed();
     const QString pwd = m_targetPwdEdit->text();
     if (addr.isEmpty()) {
-        FluentToast::showMessage(this, QStringLiteral("请输入远程主机 IP 地址"), FluentToast::Warning);
+        FluentToast::showMessage(this, QStringLiteral("请输入远程设备码或主机 IP 地址"), FluentToast::Warning);
         m_targetAddrEdit->setFocus();
         return;
     }
-    if (pwd.isEmpty()) {
-        FluentToast::showMessage(this, QStringLiteral("请输入访问密码"), FluentToast::Warning);
+
+    QString digitsOnly = addr;
+    digitsOnly.remove(QLatin1Char(' '));
+    bool allDigits = !digitsOnly.isEmpty() && digitsOnly.size() >= 6 && digitsOnly.size() <= 12;
+    for (QChar ch : digitsOnly) {
+        if (!ch.isDigit()) {
+            allDigits = false;
+            break;
+        }
+    }
+    const bool isSameAccountDevice = allDigits
+                                     && !addr.contains(QLatin1Char('.'))
+                                     && !addr.contains(QLatin1Char(':'))
+                                     && m_rendezvous
+                                     && m_rendezvous->isSameAccountPeer(digitsOnly);
+
+    if (pwd.isEmpty() && !isSameAccountDevice) {
+        FluentToast::showMessage(this, QStringLiteral("请输入访问密码（同账号在线设备码可留空免密直连）"), FluentToast::Warning);
         m_targetPwdEdit->setFocus();
         return;
     }

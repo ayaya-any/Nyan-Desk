@@ -60,6 +60,7 @@ void RemoteClientSession::connectToHost(const QString& host,
     disconnectFromHost();
     m_manualDisconnect = false;
     m_authenticated = false;
+    m_sameAccountAuthToken.clear();
     m_remoteIdentityFingerprint.clear();
     m_host = host.trimmed();
     m_port = port;
@@ -81,6 +82,7 @@ void RemoteClientSession::connectViaRendezvous(RendezvousClient* rendezvous,
     disconnectFromHost();
     m_manualDisconnect = false;
     m_authenticated = false;
+    m_sameAccountAuthToken.clear();
     m_remoteIdentityFingerprint.clear();
     m_host = targetDeviceId.trimmed();
     m_port = 0;
@@ -109,26 +111,32 @@ void RemoteClientSession::connectViaRendezvous(RendezvousClient* rendezvous,
         emit authFailed(err);
     });
 
-    connect(rendezvous, &RendezvousClient::outgoingP2pConnected, this, [this](const QString&, ReliableUdpChannel* ch) {
+    connect(rendezvous, &RendezvousClient::outgoingP2pConnected, this, [this](const QString&, ReliableUdpChannel* ch, const QString& sameAccountAuthToken) {
         if (!m_waitingRendezvous) {
             ch->closeChannel();
             ch->deleteLater();
             return;
         }
         detachRendezvousSignals();
+        m_sameAccountAuthToken = sameAccountAuthToken;
         attachConnection(new SecureConnection(ch, this));
-        emit statusTextChanged(QStringLiteral("P2P UDP 打洞成功！正在校验主机身份与安全握手..."));
+        emit statusTextChanged(sameAccountAuthToken.isEmpty()
+                                   ? QStringLiteral("P2P UDP 打洞成功！正在校验主机身份与安全握手...")
+                                   : QStringLiteral("P2P UDP 打洞成功！正在进行同账号免密安全握手..."));
     });
 
-    connect(rendezvous, &RendezvousClient::outgoingRelayConnected, this, [this](const QString&, QTcpSocket* sock, const QString&) {
+    connect(rendezvous, &RendezvousClient::outgoingRelayConnected, this, [this](const QString&, QTcpSocket* sock, const QString&, const QString& sameAccountAuthToken) {
         if (!m_waitingRendezvous) {
             sock->abort();
             sock->deleteLater();
             return;
         }
         detachRendezvousSignals();
+        m_sameAccountAuthToken = sameAccountAuthToken;
         attachConnection(new SecureConnection(sock, TransportKind::RelayTcp, this));
-        emit statusTextChanged(QStringLiteral("已接入加密中继通道，正在校验主机身份与安全握手..."));
+        emit statusTextChanged(sameAccountAuthToken.isEmpty()
+                                   ? QStringLiteral("已接入加密中继通道，正在校验主机身份与安全握手...")
+                                   : QStringLiteral("已接入加密中继通道，正在进行同账号免密安全握手..."));
     });
 
     emit statusTextChanged(QStringLiteral("正在通过中继服务查找设备 %1 ...").arg(m_host));
@@ -161,6 +169,7 @@ void RemoteClientSession::disconnectFromHost() {
         m_fileTransfer->deleteLater();
         m_fileTransfer = nullptr;
     }
+    m_sameAccountAuthToken.clear();
     m_authenticated = false;
 }
 
@@ -237,17 +246,26 @@ void RemoteClientSession::handleServerHello(const QByteArray& payload) {
     cli.clientEcdhPubKey = m_ecdh.publicKey();
     cli.clientNonce = clientNonce;
 
-    // PBKDF2-HMAC-SHA256 (10,000 iterations) proof for temporary password
-    const QByteArray tempDigest = crypto::hashTempPassword(m_password, srv.deviceId);
-    cli.tempPasswordProof = crypto::computeAuthProof(m_pendingKeys.authKey, tempDigest, srv.serverNonce, clientNonce);
-
-    // PBKDF2-HMAC-SHA256 (10,000 iterations) proof for unattended password
-    if (srv.hasUnattendedPassword && !srv.unattendedSalt.isEmpty()) {
-        const QByteArray unattDigest = crypto::hashPassword(m_password, srv.unattendedSalt);
-        cli.unattendedProof = crypto::computeAuthProof(m_pendingKeys.authKey, unattDigest, srv.serverNonce, clientNonce);
+    // Same-account passwordless direct proof (server-attested per-session secret)
+    if (!m_sameAccountAuthToken.isEmpty()) {
+        const QByteArray tokDigest = crypto::hashSameAccountToken(m_sameAccountAuthToken);
+        cli.sameAccountProof = crypto::computeAuthProof(m_pendingKeys.authKey, tokDigest, srv.serverNonce, clientNonce);
     }
 
-    emit statusTextChanged(QStringLiteral("主机身份已验证 (TOFU)，正在校验访问凭据..."));
+    // PBKDF2-HMAC-SHA256 (10,000 iterations) proofs when password is provided (or when not using same-account trust)
+    if (!m_password.isEmpty() || m_sameAccountAuthToken.isEmpty()) {
+        const QByteArray tempDigest = crypto::hashTempPassword(m_password, srv.deviceId);
+        cli.tempPasswordProof = crypto::computeAuthProof(m_pendingKeys.authKey, tempDigest, srv.serverNonce, clientNonce);
+
+        if (srv.hasUnattendedPassword && !srv.unattendedSalt.isEmpty()) {
+            const QByteArray unattDigest = crypto::hashPassword(m_password, srv.unattendedSalt);
+            cli.unattendedProof = crypto::computeAuthProof(m_pendingKeys.authKey, unattDigest, srv.serverNonce, clientNonce);
+        }
+    }
+
+    emit statusTextChanged(m_sameAccountAuthToken.isEmpty()
+                               ? QStringLiteral("主机身份已验证 (TOFU)，正在校验访问凭据...")
+                               : QStringLiteral("主机身份已验证 (TOFU)，正在完成同账号免密直连..."));
     m_conn->sendMessage(MsgType::ClientHello, serializeClientHello(cli));
 }
 

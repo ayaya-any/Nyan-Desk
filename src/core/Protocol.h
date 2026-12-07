@@ -169,6 +169,7 @@ struct ClientHelloMsg {
     QByteArray clientNonce;       // 32 bytes
     QByteArray tempPasswordProof; // 32-byte HMAC-SHA256
     QByteArray unattendedProof;   // 32-byte HMAC-SHA256
+    QByteArray sameAccountProof;  // Optional trailing 32-byte HMAC-SHA256 for passwordless same-account connect
 };
 
 struct AuthResultMsg {

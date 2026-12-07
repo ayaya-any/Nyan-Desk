@@ -39,9 +39,11 @@ public:
     HostClientSession(uint64_t sessionId,
                       QTcpSocket* socket,
                       TransportKind transportKind = TransportKind::DirectTcp,
+                      const QString& sameAccountAuthToken = {},
                       QObject* parent = nullptr);
     HostClientSession(uint64_t sessionId,
                       ReliableUdpChannel* udpChannel,
+                      const QString& sameAccountAuthToken = {},
                       QObject* parent = nullptr);
     ~HostClientSession() override;
 
@@ -83,6 +85,7 @@ private:
 
     bool m_authenticated = false;
     bool m_awaitingApproval = false;
+    QString m_sameAccountAuthToken;
     QString m_clientName;
     QString m_peerIp;
     int64_t m_connectedAtSecs = 0;
@@ -126,8 +129,8 @@ public:
     QVector<ActiveHostSessionInfo> activeSessions() const;
 
     // Attach incoming connections established via Rust Nyan-Desk-Service (P2P UDP punch or TCP Relay)
-    void attachIncomingRelaySocket(QTcpSocket* socket);
-    void attachIncomingP2pChannel(ReliableUdpChannel* channel);
+    void attachIncomingRelaySocket(QTcpSocket* socket, const QString& sameAccountAuthToken = {});
+    void attachIncomingP2pChannel(ReliableUdpChannel* channel, const QString& sameAccountAuthToken = {});
 
 signals:
     void listeningStateChanged(bool listening, uint16_t port);

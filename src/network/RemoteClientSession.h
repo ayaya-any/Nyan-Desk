@@ -101,6 +101,7 @@ private:
     QString m_host;
     uint16_t m_port = kDefaultListenPort;
     QString m_password;
+    QString m_sameAccountAuthToken;
     QString m_remoteHostName;
     QString m_remoteDeviceId;
     QString m_remoteIdentityFingerprint;

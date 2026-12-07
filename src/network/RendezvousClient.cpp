@@ -27,6 +27,23 @@ QString natTypeToWire(NatType t) {
     }
 }
 
+NatType natTypeFromWire(const QString& s) {
+    if (s == QStringLiteral("open_or_cone")) return NatType::OpenOrCone;
+    if (s == QStringLiteral("symmetric")) return NatType::Symmetric;
+    return NatType::Unknown;
+}
+
+QString normalizeDigits(const QString& raw) {
+    QString out;
+    out.reserve(raw.size());
+    for (QChar ch : raw) {
+        if (ch.isLetterOrNumber()) {
+            out.append(ch);
+        }
+    }
+    return out;
+}
+
 QString normalizeFingerprint(const QString& fp) {
     QString cleaned;
     cleaned.reserve(fp.size());
@@ -171,6 +188,7 @@ void RendezvousClient::logoutAccount() {
     }
 
     m_statusText = QStringLiteral("已退出账号，请登录普通成员账号以连接中继服务");
+    clearAccountPeers();
     emit accountStateChanged(false, {}, {});
     emit registrationChanged(false, m_statusText, m_natType);
 }
@@ -271,7 +289,54 @@ void RendezvousClient::stop() {
     m_peerTlsFingerprint.clear();
     m_natType = NatType::Unknown;
     m_statusText = QStringLiteral("未连接中继服务");
+    clearAccountPeers();
     emit registrationChanged(false, m_statusText, m_natType);
+}
+
+bool RendezvousClient::isSameAccountPeer(const QString& deviceId) const {
+    const QString norm = normalizeDigits(deviceId);
+    if (norm.isEmpty()) return false;
+    for (const auto& p : m_accountPeers) {
+        if (p.deviceId == norm) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void RendezvousClient::requestAccountPeers() {
+    if (!m_registered) return;
+    QJsonObject req;
+    req[QStringLiteral("type")] = QStringLiteral("list_account_peers");
+    sendSignalJson(req);
+}
+
+void RendezvousClient::updateAccountPeersFromJson(const QJsonArray& arr) {
+    QVector<AccountPeerInfo> parsed;
+    parsed.reserve(arr.size());
+    for (const auto& val : arr) {
+        if (!val.isObject()) continue;
+        const QJsonObject item = val.toObject();
+        AccountPeerInfo info;
+        info.deviceId = item.value(QStringLiteral("device_id")).toString();
+        info.hostName = item.value(QStringLiteral("host_name")).toString();
+        info.hostEnabled = item.value(QStringLiteral("host_enabled")).toBool(false);
+        info.natType = natTypeFromWire(item.value(QStringLiteral("nat_type")).toString());
+        info.observedIp = item.value(QStringLiteral("observed_ip")).toString();
+        info.tcpListenPort = static_cast<uint16_t>(item.value(QStringLiteral("tcp_listen_port")).toInt(0));
+        info.connectedAtMs = static_cast<int64_t>(item.value(QStringLiteral("connected_at_ms")).toInteger(0));
+        if (!info.deviceId.isEmpty()) {
+            parsed.push_back(std::move(info));
+        }
+    }
+    m_accountPeers = std::move(parsed);
+    emit accountPeersUpdated(m_accountPeers);
+}
+
+void RendezvousClient::clearAccountPeers() {
+    if (m_accountPeers.isEmpty()) return;
+    m_accountPeers.clear();
+    emit accountPeersUpdated(m_accountPeers);
 }
 
 void RendezvousClient::ensureWarmUdpSocket() {
@@ -599,6 +664,8 @@ void RendezvousClient::handleServerSignal(const QJsonObject& obj) {
             m_loggedInDisplayName = accDisplay;
             emit accountStateChanged(!accUser.isEmpty(), accUser, accDisplay);
 
+            updateAccountPeersFromJson(obj.value(QStringLiteral("account_peers")).toArray());
+
             probeStun();
             m_heartbeatTimer->start();
             const QString userTag = accUser.isEmpty() ? QString{} : QStringLiteral(" · @%1").arg(accUser);
@@ -618,6 +685,7 @@ void RendezvousClient::handleServerSignal(const QJsonObject& obj) {
                 m_accountToken.clear();
                 m_loggedInUsername.clear();
                 m_loggedInDisplayName.clear();
+                clearAccountPeers();
                 if (m_signalSocket && m_signalSocket->state() != QAbstractSocket::UnconnectedState) {
                     m_signalSocket->disconnectFromHost();
                 }
@@ -628,6 +696,11 @@ void RendezvousClient::handleServerSignal(const QJsonObject& obj) {
             }
             emit registrationChanged(false, m_statusText, m_natType);
         }
+        return;
+    }
+
+    if (type == QStringLiteral("account_peers_updated")) {
+        updateAccountPeersFromJson(obj.value(QStringLiteral("peers")).toArray());
         return;
     }
 
@@ -644,6 +717,8 @@ void RendezvousClient::handleServerSignal(const QJsonObject& obj) {
         const QString peerPub = obj.value(QStringLiteral("peer_public_udp_addr")).toString();
         const int timeoutMs = obj.value(QStringLiteral("punch_timeout_ms")).toInt(2800);
         const int rPort = obj.value(QStringLiteral("relay_port")).toInt();
+        const bool sameAccount = obj.value(QStringLiteral("same_account")).toBool(false);
+        const QString authTok = sameAccount ? obj.value(QStringLiteral("account_auth_token")).toString() : QString{};
         if (rPort > 0) m_relayPort = static_cast<uint16_t>(rPort);
 
         QStringList localUdps;
@@ -652,9 +727,11 @@ void RendezvousClient::handleServerSignal(const QJsonObject& obj) {
         }
 
         if (!isHost) {
-            emit outgoingStatusUpdate(QStringLiteral("正在尝试 IPv6/IPv4 P2P UDP NAT 打洞直连..."));
+            emit outgoingStatusUpdate(sameAccount
+                                          ? QStringLiteral("同账号免密直连：正在尝试 IPv6/IPv4 P2P UDP 打洞...")
+                                          : QStringLiteral("正在尝试 IPv6/IPv4 P2P UDP NAT 打洞直连..."));
         }
-        startPunchSession(token, isHost, peerPub, localUdps, timeoutMs);
+        startPunchSession(token, isHost, peerPub, localUdps, timeoutMs, authTok);
         return;
     }
 
@@ -663,6 +740,8 @@ void RendezvousClient::handleServerSignal(const QJsonObject& obj) {
         const bool isHost = (obj.value(QStringLiteral("role")).toString() == QStringLiteral("host"));
         const uint16_t rPort = static_cast<uint16_t>(obj.value(QStringLiteral("relay_port")).toInt(m_relayPort));
         const QString reason = obj.value(QStringLiteral("reason")).toString();
+        const bool sameAccount = obj.value(QStringLiteral("same_account")).toBool(false);
+        const QString authTok = sameAccount ? obj.value(QStringLiteral("account_auth_token")).toString() : QString{};
 
         if (auto* ch = m_pendingPunches.take(token)) {
             ch->disconnect(this);
@@ -671,9 +750,11 @@ void RendezvousClient::handleServerSignal(const QJsonObject& obj) {
         }
 
         if (!isHost) {
-            emit outgoingStatusUpdate(QStringLiteral("正在建立加密中继转发通道 (%1)...").arg(reason));
+            emit outgoingStatusUpdate(sameAccount
+                                          ? QStringLiteral("同账号免密直连：正在建立加密中继通道 (%1)...").arg(reason)
+                                          : QStringLiteral("正在建立加密中继转发通道 (%1)...").arg(reason));
         }
-        startRelayPairing(token, isHost, rPort, reason);
+        startRelayPairing(token, isHost, rPort, reason, authTok);
     }
 }
 
@@ -681,7 +762,8 @@ void RendezvousClient::startPunchSession(const QString& sessionToken,
                                          bool isHostRole,
                                          const QString& peerPublicUdp,
                                          const QStringList& peerLocalUdps,
-                                         int timeoutMs) {
+                                         int timeoutMs,
+                                         const QString& sameAccountAuthToken) {
     QStringList allAddrs;
     for (const QString& a : peerLocalUdps) {
         if (!a.isEmpty()) allAddrs.push_back(a);
@@ -694,7 +776,7 @@ void RendezvousClient::startPunchSession(const QString& sessionToken,
     auto* channel = new ReliableUdpChannel(sock, this);
     m_pendingPunches.insert(sessionToken, channel);
 
-    connect(channel, &ReliableUdpChannel::punchSucceeded, this, [this, sessionToken, isHostRole, channel](const QString&, uint16_t) {
+    connect(channel, &ReliableUdpChannel::punchSucceeded, this, [this, sessionToken, isHostRole, channel, sameAccountAuthToken](const QString&, uint16_t) {
         m_pendingPunches.remove(sessionToken);
         channel->disconnect(this);
         channel->setParent(nullptr);
@@ -705,9 +787,9 @@ void RendezvousClient::startPunchSession(const QString& sessionToken,
             res[QStringLiteral("session_token")] = sessionToken;
             res[QStringLiteral("succeeded")] = true;
             sendSignalJson(res);
-            emit outgoingP2pConnected(sessionToken, channel);
+            emit outgoingP2pConnected(sessionToken, channel, sameAccountAuthToken);
         } else {
-            emit incomingHostP2pChannel(channel);
+            emit incomingHostP2pChannel(channel, sameAccountAuthToken);
         }
     });
 
@@ -732,7 +814,8 @@ void RendezvousClient::startPunchSession(const QString& sessionToken,
 void RendezvousClient::startRelayPairing(const QString& sessionToken,
                                          bool isHostRole,
                                          uint16_t relayPort,
-                                         const QString& reason) {
+                                         const QString& reason,
+                                         const QString& sameAccountAuthToken) {
     auto* sock = new QTcpSocket(this);
     sock->setSocketOption(QAbstractSocket::LowDelayOption, 1);
     sock->setSocketOption(QAbstractSocket::KeepAliveOption, 1);
@@ -744,7 +827,7 @@ void RendezvousClient::startRelayPairing(const QString& sessionToken,
         sock->write(hs);
     });
 
-    connect(sock, &QTcpSocket::readyRead, this, [this, sock, handshakeDone, isHostRole, sessionToken, reason]() {
+    connect(sock, &QTcpSocket::readyRead, this, [this, sock, handshakeDone, isHostRole, sessionToken, reason, sameAccountAuthToken]() {
         if (*handshakeDone) return;
         if (sock->bytesAvailable() < 4) return;
         const QByteArray ack = sock->read(4);
@@ -756,9 +839,9 @@ void RendezvousClient::startRelayPairing(const QString& sessionToken,
             NYAN_LOG_INFO("Rendezvous", QStringLiteral("Relay pairing OK (role=%1, token=%2)")
                                             .arg(isHostRole ? QStringLiteral("host") : QStringLiteral("client"), sessionToken));
             if (isHostRole) {
-                emit incomingHostRelaySocket(sock);
+                emit incomingHostRelaySocket(sock, sameAccountAuthToken);
             } else {
-                emit outgoingRelayConnected(sessionToken, sock, reason);
+                emit outgoingRelayConnected(sessionToken, sock, reason, sameAccountAuthToken);
             }
         } else {
             NYAN_LOG_WARN("Rendezvous", QStringLiteral("Relay server rejected pairing (token=%1)").arg(sessionToken));
@@ -837,6 +920,7 @@ void RendezvousClient::onSignalDisconnected() {
     m_heartbeatTimer->stop();
     const bool wasReg = m_registered;
     m_registered = false;
+    clearAccountPeers();
     if (m_running) {
         m_statusText = QStringLiteral("中继服务已断开，正在重连...");
         if (wasReg) {

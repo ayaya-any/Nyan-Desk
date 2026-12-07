@@ -928,6 +928,199 @@ private slots:
 
         client.stop();
     }
+
+    void testClientHelloSameAccountProofWireCompat() {
+        ClientHelloMsg legacyMsg;
+        legacyMsg.protocolVersion = kProtocolVersion;
+        legacyMsg.clientName = QStringLiteral("LegacyClient");
+        legacyMsg.deviceId = QStringLiteral("111222333");
+        legacyMsg.clientEcdhPubKey = QByteArray(64, 'A');
+        legacyMsg.clientNonce = QByteArray(32, 'B');
+        legacyMsg.tempPasswordProof = QByteArray(32, 'C');
+        legacyMsg.unattendedProof = QByteArray();
+
+        const QByteArray legacyBytes = serializeClientHello(legacyMsg);
+        ClientHelloMsg decodedLegacy;
+        QVERIFY(deserializeClientHello(legacyBytes, decodedLegacy));
+        QCOMPARE(decodedLegacy.clientName, legacyMsg.clientName);
+        QVERIFY(decodedLegacy.sameAccountProof.isEmpty());
+
+        ClientHelloMsg sameAcctMsg = legacyMsg;
+        sameAcctMsg.tempPasswordProof.clear();
+        sameAcctMsg.sameAccountProof = crypto::hashSameAccountToken(QStringLiteral("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"));
+        QCOMPARE(sameAcctMsg.sameAccountProof.size(), 32);
+
+        const QByteArray sameAcctBytes = serializeClientHello(sameAcctMsg);
+        ClientHelloMsg decodedSameAcct;
+        QVERIFY(deserializeClientHello(sameAcctBytes, decodedSameAcct));
+        QCOMPARE(decodedSameAcct.sameAccountProof, sameAcctMsg.sameAccountProof);
+        QVERIFY(decodedSameAcct.tempPasswordProof.isEmpty());
+    }
+
+    void testLiveRustServiceSameAccountDiscoveryAndZeroAuthConnect() {
+        const QString rustExe = QStringLiteral("E:/Tools/Nyan-Desk/Nyan-Desk-Service/target/release/nyan-desk-service.exe");
+        if (!QFile::exists(rustExe)) {
+            QSKIP("Nyan-Desk-Service release binary not found");
+        }
+
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        const QString accountsPath = tempDir.filePath(QStringLiteral("accounts_same_acct.json"));
+        const uint16_t sigPort = 29828;
+        const uint16_t stun2Port = 29829;
+        const uint16_t relayPort = 29830;
+        const uint16_t adminPort = 29831;
+
+        QProcess serviceProc;
+        serviceProc.start(rustExe, {
+            QStringLiteral("--bind-addr"), QStringLiteral("127.0.0.1"),
+            QStringLiteral("--signal-port"), QString::number(sigPort),
+            QStringLiteral("--stun-primary-port"), QString::number(sigPort),
+            QStringLiteral("--stun-secondary-port"), QString::number(stun2Port),
+            QStringLiteral("--relay-port"), QString::number(relayPort),
+            QStringLiteral("--metrics-bind"), QStringLiteral("127.0.0.1:%1").arg(adminPort),
+            QStringLiteral("--accounts-file"), accountsPath,
+            QStringLiteral("--admin-username"), QStringLiteral("rootadmin"),
+            QStringLiteral("--admin-password"), QStringLiteral("AdminPass123")
+        });
+        QVERIFY2(serviceProc.waitForStarted(3000), "Failed to launch Rust nyan-desk-service.exe");
+        auto stopService = qScopeGuard([&serviceProc]() {
+            serviceProc.kill();
+            serviceProc.waitForFinished(2000);
+        });
+        QTest::qWait(400);
+
+        const QByteArray loginResp = testAdminHttpRequest(adminPort, false, "POST", "/api/admin/auth/login", {},
+                                                          R"({"username":"rootadmin","password":"AdminPass123"})");
+        const QByteArray adminToken = QJsonDocument::fromJson(loginResp).object().value(QStringLiteral("token")).toString().toUtf8();
+        QVERIFY(!adminToken.isEmpty());
+        QVERIFY(testAdminHttpRequest(adminPort, false, "POST", "/api/admin/accounts", adminToken,
+                                     R"({"username":"same_alice","display_name":"Alice","password":"AlicePass123","enabled":true})")
+                    .contains("\"ok\":true"));
+        QVERIFY(testAdminHttpRequest(adminPort, false, "POST", "/api/admin/accounts", adminToken,
+                                     R"({"username":"other_bob","display_name":"Bob","password":"BobPass123","enabled":true})")
+                    .contains("\"ok\":true"));
+
+        auto& cfg = AppSettings::instance();
+        const bool origApproval = cfg.requireApproval();
+        auto restoreApproval = qScopeGuard([&]() {
+            cfg.setRequireApproval(origApproval);
+        });
+        cfg.setHostEnabled(true);
+        // Enable manual approval to prove same-account direct connect bypasses BOTH password and approval popup!
+        cfg.setRequireApproval(true);
+        cfg.setCaptureBackend(CaptureBackend::ForceGdi);
+        cfg.regenerateTempPassword();
+
+        RemoteHostServer hostServer;
+        QSignalSpy approvalSpy(&hostServer, &RemoteHostServer::approvalRequested);
+
+        RendezvousClient hostRendezvous;
+        hostRendezvous.setDeviceIdOverride(QStringLiteral("901111111"));
+        hostRendezvous.configure(QStringLiteral("127.0.0.1"), sigPort, sigPort, stun2Port, relayPort);
+        connect(&hostRendezvous, &RendezvousClient::incomingHostP2pChannel, &hostServer, &RemoteHostServer::attachIncomingP2pChannel);
+        connect(&hostRendezvous, &RendezvousClient::incomingHostRelaySocket, &hostServer, &RemoteHostServer::attachIncomingRelaySocket);
+
+        RendezvousClient aliceClient;
+        aliceClient.setDeviceIdOverride(QStringLiteral("901222222"));
+        aliceClient.configure(QStringLiteral("127.0.0.1"), sigPort, sigPort, stun2Port, relayPort);
+
+        RendezvousClient bobClient;
+        bobClient.setDeviceIdOverride(QStringLiteral("902333333"));
+        bobClient.configure(QStringLiteral("127.0.0.1"), sigPort, sigPort, stun2Port, relayPort);
+
+        hostRendezvous.loginAccount(QStringLiteral("same_alice"), QStringLiteral("AlicePass123"));
+        QTRY_VERIFY_WITH_TIMEOUT(hostRendezvous.isRegistered(), 4000);
+
+        aliceClient.loginAccount(QStringLiteral("same_alice"), QStringLiteral("AlicePass123"));
+        QTRY_VERIFY_WITH_TIMEOUT(aliceClient.isRegistered(), 4000);
+
+        bobClient.loginAccount(QStringLiteral("other_bob"), QStringLiteral("BobPass123"));
+        QTRY_VERIFY_WITH_TIMEOUT(bobClient.isRegistered(), 4000);
+
+        // 1. Verify account peer discovery & cross-account isolation
+        QTRY_VERIFY_WITH_TIMEOUT(aliceClient.accountPeers().size() == 1, 3000);
+        QCOMPARE(aliceClient.accountPeers().first().deviceId, QStringLiteral("901111111"));
+        QVERIFY(aliceClient.accountPeers().first().hostEnabled);
+        QVERIFY(aliceClient.isSameAccountPeer(QStringLiteral("901 111 111")));
+
+        QTRY_VERIFY_WITH_TIMEOUT(hostRendezvous.accountPeers().size() == 1, 3000);
+        QCOMPARE(hostRendezvous.accountPeers().first().deviceId, QStringLiteral("901222222"));
+        QVERIFY(bobClient.accountPeers().isEmpty());
+        QVERIFY(!bobClient.isSameAccountPeer(QStringLiteral("901111111")));
+
+        QTRY_VERIFY_WITH_TIMEOUT(hostRendezvous.natType() == NatType::OpenOrCone && aliceClient.natType() == NatType::OpenOrCone, 3000);
+        hostRendezvous.sendHeartbeatNow();
+        aliceClient.sendHeartbeatNow();
+        QTest::qWait(150);
+
+        SessionConfigMsg sc;
+        sc.preferredCodec = VideoCodecType::TileDelta;
+        sc.quality = QualityPreset::Smooth;
+        sc.targetFps = 15;
+        sc.audioEnabled = false;
+        sc.clipboardEnabled = false;
+
+        // 2. Same-account P2P connect with EMPTY password -> MUST authenticate with zero approval prompts!
+        {
+            RemoteClientSession p2pSess;
+            QSignalSpy authSpy(&p2pSess, &RemoteClientSession::connectedAndAuthenticated);
+            p2pSess.connectViaRendezvous(&aliceClient, QStringLiteral("901111111"), QString{}, sc, true);
+            QVERIFY2(authSpy.wait(6000), "Same-account passwordless P2P session failed to authenticate");
+            QCOMPARE(p2pSess.transportLabel(), QStringLiteral("P2P 打洞"));
+            QCOMPARE(approvalSpy.count(), 0);
+            QSignalSpy listSpy(p2pSess.fileTransfer(), &FileTransferManager::remoteListReceived);
+            p2pSess.fileTransfer()->requestRemoteList(tempDir.path());
+            QVERIFY2(listSpy.wait(4000), "No encrypted RPC response received over same-account P2P tunnel");
+            QVERIFY(listSpy.at(0).at(0).value<FileListResponseMsg>().ok);
+            p2pSess.disconnectFromHost();
+        }
+
+        // 3. Same-account Relay connect with EMPTY password -> MUST authenticate with zero approval prompts!
+        {
+            RemoteClientSession relaySess;
+            QSignalSpy authSpy(&relaySess, &RemoteClientSession::connectedAndAuthenticated);
+            relaySess.connectViaRendezvous(&aliceClient, QStringLiteral("901111111"), QString{}, sc, false);
+            QVERIFY2(authSpy.wait(6000), "Same-account passwordless Relay session failed to authenticate");
+            QCOMPARE(relaySess.transportLabel(), QStringLiteral("中继转发"));
+            QCOMPARE(approvalSpy.count(), 0);
+            QSignalSpy listSpy(relaySess.fileTransfer(), &FileTransferManager::remoteListReceived);
+            relaySess.fileTransfer()->requestRemoteList(tempDir.path());
+            QVERIFY2(listSpy.wait(4000), "No encrypted RPC response received over same-account Relay tunnel");
+            QVERIFY(listSpy.at(0).at(0).value<FileListResponseMsg>().ok);
+            relaySess.disconnectFromHost();
+        }
+
+        // 4. Different-account (Bob -> Alice Host) with EMPTY password -> MUST be rejected!
+        {
+            RemoteClientSession bobSess;
+            QSignalSpy failSpy(&bobSess, &RemoteClientSession::authFailed);
+            QSignalSpy okSpy(&bobSess, &RemoteClientSession::connectedAndAuthenticated);
+            bobSess.connectViaRendezvous(&bobClient, QStringLiteral("901111111"), QString{}, sc, false);
+            QVERIFY2(failSpy.wait(6000), "Cross-account passwordless connect MUST be rejected");
+            QCOMPARE(okSpy.count(), 0);
+            QCOMPARE(approvalSpy.count(), 0);
+            QVERIFY(failSpy.last().at(0).toString().contains(QStringLiteral("密码")));
+            bobSess.disconnectFromHost();
+        }
+
+        // 5. Different-account (Bob -> Alice Host) with valid password still triggers manual approval!
+        {
+            RemoteClientSession bobPwdSess;
+            QSignalSpy okSpy(&bobPwdSess, &RemoteClientSession::connectedAndAuthenticated);
+            bobPwdSess.connectViaRendezvous(&bobClient, QStringLiteral("901111111"), cfg.tempPassword(), sc, false);
+            QVERIFY2(approvalSpy.wait(6000), "Cross-account connect MUST still request manual approval when requireApproval=true");
+            const uint64_t sid = approvalSpy.last().at(0).toULongLong();
+            hostServer.respondToApproval(sid, true, cfg.defaultPermissions());
+            QVERIFY2(okSpy.wait(4000), "Approved cross-account session should finish authenticating");
+            bobPwdSess.disconnectFromHost();
+        }
+
+        bobClient.stop();
+        aliceClient.stop();
+        hostRendezvous.stop();
+        hostServer.stopListening();
+    }
 };
 
 QTEST_MAIN(CoreTests)

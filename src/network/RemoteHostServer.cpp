@@ -18,16 +18,18 @@ namespace nyandesk {
 HostClientSession::HostClientSession(uint64_t sessionId,
                                      QTcpSocket* socket,
                                      TransportKind transportKind,
+                                     const QString& sameAccountAuthToken,
                                      QObject* parent)
-    : QObject(parent), m_sessionId(sessionId) {
+    : QObject(parent), m_sessionId(sessionId), m_sameAccountAuthToken(sameAccountAuthToken) {
     m_conn = new SecureConnection(socket, transportKind, this);
     initSession();
 }
 
 HostClientSession::HostClientSession(uint64_t sessionId,
                                      ReliableUdpChannel* udpChannel,
+                                     const QString& sameAccountAuthToken,
                                      QObject* parent)
-    : QObject(parent), m_sessionId(sessionId) {
+    : QObject(parent), m_sessionId(sessionId), m_sameAccountAuthToken(sameAccountAuthToken) {
     m_conn = new SecureConnection(udpChannel, this);
     initSession();
 }
@@ -120,13 +122,30 @@ void HostClientSession::handleClientHello(const QByteArray& payload) {
     }
 
     auto& cfg = AppSettings::instance();
+
+    // 0. Same-account passwordless direct trust (cryptographically proven via per-session server token)
+    if (!m_sameAccountAuthToken.isEmpty() && !cli.sameAccountProof.isEmpty()) {
+        const QByteArray tokenDigest = crypto::hashSameAccountToken(m_sameAccountAuthToken);
+        const QByteArray expectedSameAccount = crypto::computeAuthProof(
+            m_pendingKeys.authKey, tokenDigest, m_serverNonce, cli.clientNonce);
+        if (crypto::constantTimeEqual(cli.sameAccountProof, expectedSameAccount)) {
+            NYAN_LOG_INFO("Host", QStringLiteral("Session %1 trusted via same-account zero-auth handshake from %2 (%3)")
+                                      .arg(m_sessionId)
+                                      .arg(m_clientName, m_peerIp));
+            finalizeAuth(true, cfg.defaultPermissions(), {});
+            return;
+        }
+    }
+
     bool pwdOk = false;
 
     // 1. Check temporary session password (PBKDF2-HMAC-SHA256 10,000 iterations bound to host deviceId)
-    const QByteArray tempDigest = crypto::hashTempPassword(cfg.tempPassword(), cfg.deviceId());
-    const QByteArray expectedTempProof = crypto::computeAuthProof(m_pendingKeys.authKey, tempDigest, m_serverNonce, cli.clientNonce);
-    if (crypto::constantTimeEqual(cli.tempPasswordProof, expectedTempProof)) {
-        pwdOk = true;
+    if (!cli.tempPasswordProof.isEmpty()) {
+        const QByteArray tempDigest = crypto::hashTempPassword(cfg.tempPassword(), cfg.deviceId());
+        const QByteArray expectedTempProof = crypto::computeAuthProof(m_pendingKeys.authKey, tempDigest, m_serverNonce, cli.clientNonce);
+        if (crypto::constantTimeEqual(cli.tempPasswordProof, expectedTempProof)) {
+            pwdOk = true;
+        }
     }
 
     // 2. Check optional unattended access password (PBKDF2-HMAC-SHA256 10,000 iterations)
@@ -649,11 +668,11 @@ void RemoteHostServer::onNewConnection() {
     while (m_server->hasPendingConnections()) {
         QTcpSocket* sock = m_server->nextPendingConnection();
         const uint64_t sid = m_nextSessionId++;
-        registerSession(new HostClientSession(sid, sock, TransportKind::DirectTcp, this));
+        registerSession(new HostClientSession(sid, sock, TransportKind::DirectTcp, {}, this));
     }
 }
 
-void RemoteHostServer::attachIncomingRelaySocket(QTcpSocket* socket) {
+void RemoteHostServer::attachIncomingRelaySocket(QTcpSocket* socket, const QString& sameAccountAuthToken) {
     if (!socket) return;
     if (!AppSettings::instance().hostEnabled()) {
         socket->abort();
@@ -661,10 +680,10 @@ void RemoteHostServer::attachIncomingRelaySocket(QTcpSocket* socket) {
         return;
     }
     const uint64_t sid = m_nextSessionId++;
-    registerSession(new HostClientSession(sid, socket, TransportKind::RelayTcp, this));
+    registerSession(new HostClientSession(sid, socket, TransportKind::RelayTcp, sameAccountAuthToken, this));
 }
 
-void RemoteHostServer::attachIncomingP2pChannel(ReliableUdpChannel* channel) {
+void RemoteHostServer::attachIncomingP2pChannel(ReliableUdpChannel* channel, const QString& sameAccountAuthToken) {
     if (!channel) return;
     if (!AppSettings::instance().hostEnabled()) {
         channel->closeChannel();
@@ -672,7 +691,7 @@ void RemoteHostServer::attachIncomingP2pChannel(ReliableUdpChannel* channel) {
         return;
     }
     const uint64_t sid = m_nextSessionId++;
-    registerSession(new HostClientSession(sid, channel, this));
+    registerSession(new HostClientSession(sid, channel, sameAccountAuthToken, this));
 }
 
 void RemoteHostServer::registerSession(HostClientSession* session) {

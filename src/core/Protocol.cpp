@@ -60,7 +60,7 @@ bool deserializeServerHello(const QByteArray& data, ServerHelloMsg& out) {
 }
 
 QByteArray serializeClientHello(const ClientHelloMsg& msg) {
-    WireWriter w(256);
+    WireWriter w(296);
     w.writeU32(msg.protocolVersion)
         .writeString(msg.clientName)
         .writeString(msg.deviceId)
@@ -68,6 +68,9 @@ QByteArray serializeClientHello(const ClientHelloMsg& msg) {
         .writeBytes(msg.clientNonce)
         .writeBytes(msg.tempPasswordProof)
         .writeBytes(msg.unattendedProof);
+    if (!msg.sameAccountProof.isEmpty()) {
+        w.writeBytes(msg.sameAccountProof);
+    }
     return w.finish();
 }
 
@@ -80,6 +83,11 @@ bool deserializeClientHello(const QByteArray& data, ClientHelloMsg& out) {
     out.clientNonce = r.readBytes(128);
     out.tempPasswordProof = r.readBytes(128);
     out.unattendedProof = r.readBytes(128);
+    if (r.remaining() >= 4) {
+        out.sameAccountProof = r.readBytes(128);
+    } else {
+        out.sameAccountProof.clear();
+    }
     return r.ok();
 }
 

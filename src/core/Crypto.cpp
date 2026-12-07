@@ -172,6 +172,10 @@ QByteArray hashTempPassword(const QString& password, const QString& hostDeviceId
     return pbkdf2HmacSha256(password.toUtf8(), salt, kPasswordKdfIterations, 32);
 }
 
+QByteArray hashSameAccountToken(const QString& accountAuthToken) {
+    return sha256(QByteArrayLiteral("NyanDesk-SameAccount-v2:") + accountAuthToken.toUtf8());
+}
+
 QString formatSha256Fingerprint(const QByteArray& rawBytes) {
     if (rawBytes.isEmpty()) return {};
     const QByteArray digest = sha256(rawBytes);
