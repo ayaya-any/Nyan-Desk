@@ -1,7 +1,9 @@
 cmake_minimum_required(VERSION 3.24)
 
+set(NYANDESK_VERSION "0.1.0" CACHE STRING "Application version (major.minor.patch)")
+
 project(NyanDesk
-    VERSION 1.2.0
+    VERSION ${NYANDESK_VERSION}
     DESCRIPTION "Windows Remote Desktop Control Software (C++20 + Qt6 + Fluent Design)"
     LANGUAGES C CXX
 )
@@ -104,6 +106,12 @@ set(NYANDESK_CORE_SOURCES
 
 add_library(nyandesk_core STATIC ${NYANDESK_CORE_SOURCES})
 target_include_directories(nyandesk_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_definitions(nyandesk_core PUBLIC
+    NYANDESK_VERSION_STRING="${PROJECT_VERSION}"
+    NYANDESK_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
+    NYANDESK_VERSION_MINOR=${PROJECT_VERSION_MINOR}
+    NYANDESK_VERSION_PATCH=${PROJECT_VERSION_PATCH}
+)
 target_link_libraries(nyandesk_core PUBLIC
     Qt6::Core
     Qt6::Gui
@@ -175,6 +183,7 @@ target_link_libraries(NyanDeskTests PRIVATE
     Qt6::Test
 )
 add_test(NAME NyanDeskTests COMMAND NyanDeskTests)
+get_filename_component(NYAN_QT6_ROOT "${Qt6_DIR}/../../.." ABSOLUTE)
 set_tests_properties(NyanDeskTests PROPERTIES
-    ENVIRONMENT "PATH=D:/Qt/6.12.0/msvc2022_64/bin;$ENV{PATH};QT_PLUGIN_PATH=D:/Qt/6.12.0/msvc2022_64/plugins;QT_QPA_PLATFORM=offscreen"
+    ENVIRONMENT "PATH=${NYAN_QT6_ROOT}/bin;$ENV{PATH};QT_PLUGIN_PATH=${NYAN_QT6_ROOT}/plugins;QT_QPA_PLATFORM=offscreen"
 )

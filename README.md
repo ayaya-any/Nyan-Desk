@@ -35,3 +35,12 @@ ctest --test-dir build/release --output-on-failure
 ```powershell
 D:\Qt\6.12.0\msvc2022_64\bin\windeployqt.exe --release build\release\NyanDesk.exe
 ```
+
+## 自动发布（GitHub Actions）
+
+项目已配置 [.github/workflows/release.yml](.github/workflows/release.yml)，推送 `v*` 标签（如 `v0.1.0`）时会自动在 Windows Runner 上编译 Release 版本、运行无头核心测试、调用 `windeployqt` 打包绿色便携版 ZIP 并发布至 GitHub Releases（附带 `SHA256SUMS.txt`）：
+
+```powershell
+git tag v0.1.0
+git push origin v0.1.0
+```

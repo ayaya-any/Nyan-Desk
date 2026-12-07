@@ -18,7 +18,7 @@ int main(int argc, char* argv[]) {
     QApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("Nyan-Desk"));
     app.setOrganizationName(QStringLiteral("NyanDesk"));
-    app.setApplicationVersion(QStringLiteral("1.0.0"));
+    app.setApplicationVersion(QStringLiteral(NYANDESK_VERSION_STRING));
 
     qRegisterMetaType<nyandesk::MsgType>("nyandesk::MsgType");
     qRegisterMetaType<nyandesk::NatType>("nyandesk::NatType");
@@ -32,7 +32,7 @@ int main(int argc, char* argv[]) {
 
     const QString logPath = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) + QStringLiteral("/nyandesk.log");
     nyandesk::Logger::instance().init(logPath);
-    NYAN_LOG_INFO("App", QStringLiteral("Starting Nyan-Desk v1.0.0"));
+    NYAN_LOG_INFO("App", QStringLiteral("Starting Nyan-Desk v%1").arg(QStringLiteral(NYANDESK_VERSION_STRING)));
 
     nyandesk::AppSettings::instance().load();
     nyandesk::ui::FluentTheme::instance().refresh();

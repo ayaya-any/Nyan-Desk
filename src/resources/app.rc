@@ -1,1 +1,44 @@
+#include <winver.h>
+
+#ifndef NYANDESK_VERSION_MAJOR
+#define NYANDESK_VERSION_MAJOR 0
+#endif
+#ifndef NYANDESK_VERSION_MINOR
+#define NYANDESK_VERSION_MINOR 1
+#endif
+#ifndef NYANDESK_VERSION_PATCH
+#define NYANDESK_VERSION_PATCH 0
+#endif
+#ifndef NYANDESK_VERSION_STRING
+#define NYANDESK_VERSION_STRING "0.1.0"
+#endif
+
 IDI_ICON1 ICON DISCARDABLE "nyandesk.ico"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION NYANDESK_VERSION_MAJOR,NYANDESK_VERSION_MINOR,NYANDESK_VERSION_PATCH,0
+ PRODUCTVERSION NYANDESK_VERSION_MAJOR,NYANDESK_VERSION_MINOR,NYANDESK_VERSION_PATCH,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "NyanDesk\0"
+            VALUE "FileDescription", "Nyan-Desk Remote Desktop Control\0"
+            VALUE "FileVersion", NYANDESK_VERSION_STRING "\0"
+            VALUE "InternalName", "NyanDesk\0"
+            VALUE "OriginalFilename", "NyanDesk.exe\0"
+            VALUE "ProductName", "Nyan-Desk\0"
+            VALUE "ProductVersion", NYANDESK_VERSION_STRING "\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

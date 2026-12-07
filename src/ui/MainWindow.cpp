@@ -931,7 +931,9 @@ QWidget* MainWindow::buildAboutPage() {
 
     auto* txtCol = new QVBoxLayout();
     txtCol->setSpacing(6);
-    auto* nameLbl = new QLabel(QStringLiteral("Nyan-Desk 远程桌面控制软件  v1.2.0"), heroCard);
+    auto* nameLbl = new QLabel(
+        QStringLiteral("Nyan-Desk 远程桌面控制软件  v%1").arg(QStringLiteral(NYANDESK_VERSION_STRING)),
+        heroCard);
     nameLbl->setFont(FluentTheme::titleFont());
     auto syncName = [nameLbl]() {
         nameLbl->setStyleSheet(QStringLiteral("color: %1;").arg(FluentTheme::instance().palette().textPrimary.name(QColor::HexArgb)));
