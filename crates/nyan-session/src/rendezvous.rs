@@ -8,11 +8,14 @@ use crate::lan::local_ip_addresses;
 use crate::settings::AppSettings;
 use nyan_crypto::{format_sha256_fingerprint, normalize_fingerprint};
 use nyan_transport::{
-    parse_udp_endpoint, PreparedUdpSocket, ReliableUdpChannel,
+    parse_udp_endpoint, probe_stun_detailed, punch_with_plan, tcp_simultaneous_punch,
+    try_map_router_port, NatProbeResult, PreparedUdpSocket, PunchPlan, ReliableUdpChannel,
+    TrickleCandidateUpdate, DEFAULT_BIRTHDAY_SOCKETS_DESKTOP,
+    DEFAULT_BIRTHDAY_SPRAY_PORTS_DESKTOP, DEFAULT_PORT_PREDICT_WINDOW,
 };
 use nyan_wire::{
-    build_stun_probe_packet, parse_stun_probe_response, AccountPeerItem, ClientSignal, NatType,
-    RelayHandshake, RelayRole, ServerSignal, MAX_SIGNAL_FRAME_LEN, RELAY_RESPONSE_OK,
+    build_stun_probe_packet, AccountPeerItem, ClientSignal, NatType, PunchStrategy, RelayHandshake,
+    RelayRole, ServerSignal, MAX_SIGNAL_FRAME_LEN, RELAY_RESPONSE_OK,
 };
 use parking_lot::RwLock;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -57,11 +60,36 @@ pub struct AccountLoginResponse {
     pub message: String,
 }
 
+/// Background P2P channel produced while a session is already streaming over Relay TCP,
+/// ready for authenticated `"NYUP"` hot-upgrade inside `HostSession` / `ClientSession`.
+pub enum HotUpgradeTransport {
+    P2pUdp {
+        channel: ReliableUdpChannel,
+        epoch: u32,
+        session_token: String,
+        label: String,
+    },
+    P2pTcp {
+        stream: TcpStream,
+        epoch: u32,
+        session_token: String,
+        label: String,
+    },
+}
+
 /// An incoming P2P or Relay connection established on behalf of the local Host server.
 pub enum IncomingRendezvousTransport {
     Udp {
         channel: ReliableUdpChannel,
         peer_name: String,
+        label: String,
+        same_account: bool,
+        account_auth_token: Option<String>,
+    },
+    P2pTcp {
+        stream: TcpStream,
+        peer_name: String,
+        label: String,
         same_account: bool,
         account_auth_token: Option<String>,
     },
@@ -70,6 +98,7 @@ pub enum IncomingRendezvousTransport {
         peer_name: String,
         same_account: bool,
         account_auth_token: Option<String>,
+        upgrade_rx: Option<mpsc::UnboundedReceiver<HotUpgradeTransport>>,
     },
 }
 
@@ -78,6 +107,14 @@ pub enum OutgoingRendezvousTransport {
     Udp {
         channel: ReliableUdpChannel,
         peer_name: String,
+        label: String,
+        same_account: bool,
+        account_auth_token: Option<String>,
+    },
+    P2pTcp {
+        stream: TcpStream,
+        peer_name: String,
+        label: String,
         same_account: bool,
         account_auth_token: Option<String>,
     },
@@ -86,6 +123,7 @@ pub enum OutgoingRendezvousTransport {
         peer_name: String,
         same_account: bool,
         account_auth_token: Option<String>,
+        upgrade_rx: Option<mpsc::UnboundedReceiver<HotUpgradeTransport>>,
     },
 }
 
@@ -348,66 +386,274 @@ async fn recv_signal_msg(stream: &mut dyn SignalStream) -> Result<ServerSignal, 
     serde_json::from_slice(&body).map_err(|e| format!("invalid signal json: {e}"))
 }
 
+fn format_sockaddr_string(addr: SocketAddr) -> String {
+    match addr {
+        SocketAddr::V4(v4) => format!("{}:{}", v4.ip(), v4.port()),
+        SocketAddr::V6(v6) => format!("[{}]:{}", v6.ip(), v6.port()),
+    }
+}
+
+fn build_stun_targets(
+    server_ip: IpAddr,
+    primary_port: u16,
+    secondary_port: u16,
+    tertiary_port: u16,
+    alt_ip: Option<&str>,
+) -> Vec<SocketAddr> {
+    let mut targets = Vec::with_capacity(4);
+    if primary_port > 0 {
+        targets.push(SocketAddr::new(server_ip, primary_port));
+    }
+    if secondary_port > 0 && secondary_port != primary_port {
+        targets.push(SocketAddr::new(server_ip, secondary_port));
+    }
+    if tertiary_port > 0 && tertiary_port != primary_port && tertiary_port != secondary_port {
+        targets.push(SocketAddr::new(server_ip, tertiary_port));
+    }
+    if let Some(raw_alt) = alt_ip {
+        if let Ok(parsed_alt) = raw_alt.trim().parse::<IpAddr>() {
+            if parsed_alt != server_ip && primary_port > 0 {
+                targets.push(SocketAddr::new(parsed_alt, primary_port));
+            }
+        }
+    }
+    targets
+}
+
 async fn probe_stun_nat(
     warm_udp: &PreparedUdpSocket,
     server_ip: IpAddr,
     primary_port: u16,
     secondary_port: u16,
-) -> (Option<String>, NatType) {
-    let mut primary_mapped: Option<String> = None;
-    let mut secondary_mapped: Option<String> = None;
+    tertiary_port: u16,
+    alt_ip: Option<&str>,
+) -> NatProbeResult {
+    let targets = build_stun_targets(server_ip, primary_port, secondary_port, tertiary_port, alt_ip);
+    probe_stun_detailed(warm_udp.socket(), &targets, Duration::from_millis(900)).await
+}
 
-    let tx1 = 1001u64;
-    let tx2 = 1002u64;
-    let p1 = build_stun_probe_packet(tx1);
-    let _ = warm_udp
-        .socket()
-        .send_to(&p1, SocketAddr::new(server_ip, primary_port))
-        .await;
-    if secondary_port > 0 && secondary_port != primary_port {
-        let p2 = build_stun_probe_packet(tx2);
-        let _ = warm_udp
-            .socket()
-            .send_to(&p2, SocketAddr::new(server_ip, secondary_port))
-            .await;
+fn format_nat_status_label(probe: &NatProbeResult, upnp_addr: &Option<String>) -> String {
+    if upnp_addr.is_some() {
+        return "UPnP/NAT-PMP 直通".to_string();
+    }
+    match probe.nat_type {
+        NatType::OpenOrCone => "Cone NAT (支持打洞)".to_string(),
+        NatType::Symmetric => {
+            if let Some(d) = probe.port_delta {
+                format!("Symmetric NAT (线性{:+}, 预测穿透)", d)
+            } else if probe.port_random {
+                "Symmetric NAT (随机/多口穿透)".to_string()
+            } else {
+                "Symmetric NAT (穿透+热升级)".to_string()
+            }
+        }
+        NatType::Unknown => "NAT 探测中".to_string(),
+    }
+}
+
+fn build_nat_capabilities_signal(
+    probe: &NatProbeResult,
+    upnp_addr: &Option<String>,
+    observed_ip: &str,
+    observed_tcp_port: u16,
+) -> ClientSignal {
+    let public_tcp_addr = if !observed_ip.is_empty() && observed_tcp_port > 0 {
+        if observed_ip.contains(':') {
+            Some(format!("[{observed_ip}]:{observed_tcp_port}"))
+        } else {
+            Some(format!("{observed_ip}:{observed_tcp_port}"))
+        }
+    } else {
+        None
+    };
+    ClientSignal::NatCapabilities {
+        nat_port_delta: probe.port_delta,
+        nat_port_random: probe.port_random,
+        upnp_mapped_addr: upnp_addr.clone(),
+        public_udp_v6_addr: probe.public_udp_v6_addr.map(format_sockaddr_string),
+        public_tcp_addr,
+        rtt_ms: probe.rtt_ms,
+        supports_parallel_relay: true,
+        supports_birthday_spray: true,
+        supports_tcp_punch: true,
+    }
+}
+
+/// Runs multi-strategy P2P punching (fresh STUN + `FreshCandidates` trickle + `punch_with_plan`
+/// racing optional `tcp_simultaneous_punch` fallback).
+#[allow(clippy::too_many_arguments)]
+async fn execute_nat_punch_plan(
+    taken_udp: Option<PreparedUdpSocket>,
+    session_token: String,
+    strategy: PunchStrategy,
+    punch_delay_ms: u32,
+    local_probe: NatProbeResult,
+    upnp_mapped_addr: Option<String>,
+    peer_nat_type: NatType,
+    peer_nat_port_delta: Option<i16>,
+    peer_nat_port_random: bool,
+    peer_public_udp_addr: Option<String>,
+    peer_public_udp_v6_addr: Option<String>,
+    peer_public_tcp_addr: Option<String>,
+    peer_local_udp_addrs: Vec<String>,
+    peer_local_tcp_addrs: Vec<String>,
+    stun_targets: Vec<SocketAddr>,
+    trickle_rx: mpsc::UnboundedReceiver<TrickleCandidateUpdate>,
+    sig_tx: mpsc::UnboundedSender<ClientSignal>,
+    timeout: Duration,
+) -> Option<HotUpgradeTransport> {
+    let mut fresh_probe = local_probe;
+
+    // 1. Fresh pre-punch STUN probe (< 350 ms) on the EXACT socket we're about to punch with,
+    //    then immediately trickle FreshCandidates so the peer's puncher uses our newest port & delta.
+    if let Some(ref sock) = taken_udp {
+        let local_udp_port = sock.local_addr().port();
+        if !stun_targets.is_empty() {
+            let p = probe_stun_detailed(sock.socket(), &stun_targets, Duration::from_millis(380)).await;
+            if p.probes_succeeded > 0 {
+                fresh_probe = p;
+            }
+        }
+        let fresh_pub = upnp_mapped_addr
+            .clone()
+            .or_else(|| fresh_probe.public_udp_addr.map(format_sockaddr_string));
+        let fresh_v6 = fresh_probe.public_udp_v6_addr.map(format_sockaddr_string);
+        let local_addrs: Vec<String> = local_ip_addresses()
+            .into_iter()
+            .map(|ip| {
+                if ip.contains(':') {
+                    format!("[{ip}]:{local_udp_port}")
+                } else {
+                    format!("{ip}:{local_udp_port}")
+                }
+            })
+            .collect();
+        let _ = sig_tx.send(ClientSignal::FreshCandidates {
+            session_token: session_token.clone(),
+            public_udp_addr: fresh_pub,
+            public_udp_v6_addr: fresh_v6,
+            public_tcp_addr: None,
+            nat_port_delta: fresh_probe.port_delta,
+            nat_port_random: fresh_probe.port_random,
+            local_udp_addrs: local_addrs,
+        });
     }
 
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(600);
-    let mut buf = [0u8; 512];
-    while tokio::time::Instant::now() < deadline {
-        let Ok(Ok((n, _))) =
-            tokio::time::timeout_at(deadline, warm_udp.socket().recv_from(&mut buf)).await
-        else {
-            break;
-        };
-        if let Some(resp) = parse_stun_probe_response(&buf[..n]) {
-            let formatted = if resp.public_ip.contains(':') {
-                format!("[{}]:{}", resp.public_ip, resp.public_port)
-            } else {
-                format!("{}:{}", resp.public_ip, resp.public_port)
-            };
-            if resp.tx_id == tx1 {
-                primary_mapped = Some(formatted);
-            } else if resp.tx_id == tx2 {
-                secondary_mapped = Some(formatted);
-            }
-            if primary_mapped.is_some()
-                && (secondary_port == 0
-                    || secondary_port == primary_port
-                    || secondary_mapped.is_some())
-            {
-                break;
+    let parsed_pub_v4 = peer_public_udp_addr.as_deref().and_then(parse_udp_endpoint);
+    let parsed_pub_v6 = peer_public_udp_v6_addr.as_deref().and_then(parse_udp_endpoint);
+    let parsed_local_udp: Vec<SocketAddr> = peer_local_udp_addrs
+        .iter()
+        .filter_map(|s| parse_udp_endpoint(s))
+        .collect();
+
+    let mut parsed_tcp_cands: Vec<SocketAddr> = Vec::new();
+    if let Some(a) = peer_public_tcp_addr.as_deref().and_then(parse_udp_endpoint) {
+        parsed_tcp_cands.push(a);
+    }
+    for s in &peer_local_tcp_addrs {
+        if let Some(a) = parse_udp_endpoint(s) {
+            if !parsed_tcp_cands.contains(&a) {
+                parsed_tcp_cands.push(a);
             }
         }
     }
 
-    let nat = match (&primary_mapped, &secondary_mapped) {
-        (Some(a), Some(b)) if a == b => NatType::OpenOrCone,
-        (Some(_), Some(_)) => NatType::Symmetric,
-        (Some(_), None) => NatType::OpenOrCone,
-        _ => NatType::Unknown,
+    let local_eff_nat = if upnp_mapped_addr.is_some() {
+        NatType::OpenOrCone
+    } else {
+        fresh_probe.nat_type
     };
-    (primary_mapped, nat)
+    let plan = PunchPlan {
+        session_token: session_token.clone(),
+        strategy,
+        punch_delay_ms,
+        local_nat_type: local_eff_nat,
+        local_port_random: fresh_probe.port_random && upnp_mapped_addr.is_none(),
+        peer_nat_type,
+        peer_port_delta: peer_nat_port_delta,
+        peer_port_random: peer_nat_port_random,
+        peer_public_udp_addr: parsed_pub_v4,
+        peer_public_udp_v6_addr: parsed_pub_v6,
+        peer_local_udp_addrs: parsed_local_udp,
+        enable_low_ttl_warmup: true,
+        port_predict_window: DEFAULT_PORT_PREDICT_WINDOW,
+        birthday_socket_count: DEFAULT_BIRTHDAY_SOCKETS_DESKTOP,
+        birthday_spray_ports: DEFAULT_BIRTHDAY_SPRAY_PORTS_DESKTOP,
+    };
+
+    let tcp_delay_before_start = if strategy == PunchStrategy::TcpSimultaneous {
+        Duration::ZERO
+    } else {
+        Duration::from_millis(3200)
+    };
+    let can_try_tcp = !parsed_tcp_cands.is_empty();
+
+    let udp_fut = async {
+        match taken_udp {
+            Some(sock) if strategy != PunchStrategy::TcpSimultaneous => {
+                punch_with_plan(sock, None, plan, Some(trickle_rx), timeout)
+                    .await
+                    .ok()
+            }
+            _ => None,
+        }
+    };
+
+    let tcp_fut = async {
+        if !can_try_tcp {
+            return None;
+        }
+        if !tcp_delay_before_start.is_zero() {
+            tokio::time::sleep(tcp_delay_before_start).await;
+        }
+        let remaining = timeout.saturating_sub(tcp_delay_before_start);
+        if remaining < Duration::from_millis(400) {
+            return None;
+        }
+        let bind_addr: SocketAddr = "0.0.0.0:0".parse().ok()?;
+        tcp_simultaneous_punch(
+            bind_addr,
+            &session_token,
+            parsed_tcp_cands,
+            punch_delay_ms,
+            remaining,
+        )
+        .await
+        .ok()
+    };
+
+    tokio::pin!(udp_fut);
+    tokio::pin!(tcp_fut);
+
+    let mut udp_done = false;
+    let mut tcp_done = !can_try_tcp;
+    while !udp_done || !tcp_done {
+        tokio::select! {
+            res = &mut udp_fut, if !udp_done => {
+                udp_done = true;
+                if let Some(ch) = res {
+                    return Some(HotUpgradeTransport::P2pUdp {
+                        channel: ch,
+                        epoch: 1,
+                        session_token: session_token.clone(),
+                        label: format!("P2P UDP ({})", strategy.label_zh()),
+                    });
+                }
+            }
+            res = &mut tcp_fut, if !tcp_done => {
+                tcp_done = true;
+                if let Some(stream) = res {
+                    return Some(HotUpgradeTransport::P2pTcp {
+                        stream,
+                        epoch: 1,
+                        session_token: session_token.clone(),
+                        label: "P2P TCP (同时打开)".to_string(),
+                    });
+                }
+            }
+        }
+    }
+    None
 }
 
 async fn dial_relay_socket(
@@ -465,7 +711,10 @@ async fn run_rendezvous_actor(
         String,
         oneshot::Sender<Result<OutgoingRendezvousTransport, String>>,
     > = HashMap::new();
+    let mut active_trickle_txs: HashMap<String, mpsc::UnboundedSender<TrickleCandidateUpdate>> =
+        HashMap::new();
     let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<ClientSignal>();
+    let (upnp_tx, mut upnp_rx) = mpsc::unbounded_channel::<Option<String>>();
 
     loop {
         let cfg = settings.snapshot();
@@ -573,21 +822,47 @@ async fn run_rendezvous_actor(
             }
         };
 
-        // Prepare warm dual-stack UDP socket and run STUN probe
+        // Prepare warm dual-stack UDP socket and run initial STUN probe + async UPnP/NAT-PMP mapping
         let mut warm_udp = PreparedUdpSocket::bind(true)
             .or_else(|_| PreparedUdpSocket::bind(false))
             .ok();
-        let (mut public_udp_addr, mut nat_type) = if let Some(u) = &warm_udp {
+        let mut stun_primary_port = cfg.service_signal_port;
+        let mut stun_secondary_port = cfg.service_stun_secondary_port;
+        let mut stun_tertiary_port: u16 = 0;
+        let mut stun_alt_ip: Option<String> = None;
+        let mut observed_ip_str = String::new();
+        let mut observed_tcp_port: u16 = 0;
+        let mut upnp_mapped_addr: Option<String> = None;
+        let mut did_tri_stun = false;
+
+        let mut nat_probe = if let Some(u) = &warm_udp {
             probe_stun_nat(
                 u,
                 server_peer_addr.ip(),
-                cfg.service_signal_port,
-                cfg.service_stun_secondary_port,
+                stun_primary_port,
+                stun_secondary_port,
+                0,
+                None,
             )
             .await
         } else {
-            (None, NatType::Unknown)
+            NatProbeResult::default()
         };
+        let mut public_udp_addr: Option<String> =
+            nat_probe.public_udp_addr.map(format_sockaddr_string);
+        let mut nat_type: NatType = nat_probe.nat_type;
+
+        // Fire non-blocking background UPnP/NAT-PMP/PCP mapping for the warm UDP port
+        if let Some(u) = &warm_udp {
+            let lport = u.local_addr().port();
+            let tx_u = upnp_tx.clone();
+            tokio::spawn(async move {
+                let mapped = try_map_router_port(lport, false, 3600, Duration::from_millis(1400))
+                    .await
+                    .map(|r| format_sockaddr_string(r.external_addr));
+                let _ = tx_u.send(mapped);
+            });
+        }
 
         let mut active_login_reply: Option<oneshot::Sender<AccountLoginResponse>> = None;
 
@@ -614,21 +889,54 @@ async fn run_rendezvous_actor(
 
         let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut hb_counter = 0u32;
 
         let mut reconnect_now = false;
         while !reconnect_now {
             tokio::select! {
                 _ = heartbeat.tick() => {
+                    hb_counter = hb_counter.wrapping_add(1);
                     if status_out.read().registered {
+                        // Every 20s, emit one tiny STUN keepalive packet on warm_udp to prevent NAT pinhole expiry
+                        if hb_counter % 2 == 0 {
+                            if let Some(ref u) = warm_udp {
+                                let keep_pkt = build_stun_probe_packet(0x4B45_4550_0000_0000 | hb_counter as u64);
+                                let target = SocketAddr::new(server_peer_addr.ip(), stun_primary_port);
+                                let _ = u.socket().send_to(&keep_pkt, target).await;
+                            }
+                        }
                         let snap = settings.snapshot();
                         let hb = ClientSignal::Heartbeat {
                             host_enabled: snap.host_enabled,
                             udp_local_port: warm_udp.as_ref().map(|u| u.local_addr().port()).unwrap_or(0),
-                            public_udp_addr: public_udp_addr.clone(),
-                            nat_type,
+                            public_udp_addr: upnp_mapped_addr.clone().or_else(|| public_udp_addr.clone()),
+                            nat_type: if upnp_mapped_addr.is_some() { NatType::OpenOrCone } else { nat_type },
                         };
                         if send_signal_msg(stream.as_mut(), &hb).await.is_err() {
                             break;
+                        }
+                    }
+                }
+                Some(mapped_opt) = upnp_rx.recv() => {
+                    if let Some(mapped) = mapped_opt {
+                        tracing::info!(addr = %mapped, "Active router port mapping (UPnP/NAT-PMP/PCP) succeeded");
+                        upnp_mapped_addr = Some(mapped);
+                        if status_out.read().registered {
+                            let cap_sig = build_nat_capabilities_signal(
+                                &nat_probe,
+                                &upnp_mapped_addr,
+                                &observed_ip_str,
+                                observed_tcp_port,
+                            );
+                            let _ = send_signal_msg(stream.as_mut(), &cap_sig).await;
+                            let snap = settings.snapshot();
+                            let mut st = status_out.write();
+                            st.nat_type = NatType::OpenOrCone;
+                            st.status_text = format!(
+                                "已上线{} · {}",
+                                if snap.service_use_tls { " (TLS)" } else { "" },
+                                format_nat_status_label(&nat_probe, &upnp_mapped_addr)
+                            );
                         }
                     }
                 }
@@ -738,23 +1046,44 @@ async fn run_rendezvous_actor(
                             ok,
                             error,
                             observed_ip,
+                            stun_primary_port: ack_sp,
+                            stun_secondary_port: ack_ss,
                             account_invalid,
                             account_peers,
                             ..
                         } => {
                             if ok {
+                                if ack_sp > 0 {
+                                    stun_primary_port = ack_sp;
+                                }
+                                if ack_ss > 0 {
+                                    stun_secondary_port = ack_ss;
+                                }
+                                observed_ip_str = observed_ip.clone();
                                 let snap = settings.snapshot();
                                 *status_out.write() = RendezvousStatus {
                                     registered: true,
                                     status_text: format!(
                                         "已上线{} · {}",
                                         if snap.service_use_tls { " (TLS)" } else { "" },
-                                        nat_type.label_zh()
+                                        format_nat_status_label(&nat_probe, &upnp_mapped_addr)
                                     ),
-                                    nat_type,
+                                    nat_type: if upnp_mapped_addr.is_some() {
+                                        NatType::OpenOrCone
+                                    } else {
+                                        nat_type
+                                    },
                                     observed_ip,
                                     account_peers,
                                 };
+                                // Advertise extended NAT traversal capabilities -> server replies StunEndpoints
+                                let cap_sig = build_nat_capabilities_signal(
+                                    &nat_probe,
+                                    &upnp_mapped_addr,
+                                    &observed_ip_str,
+                                    observed_tcp_port,
+                                );
+                                let _ = send_signal_msg(stream.as_mut(), &cap_sig).await;
                             } else {
                                 if account_invalid {
                                     settings.clear_service_account_session();
@@ -767,6 +1096,395 @@ async fn run_rendezvous_actor(
                                     account_peers: Vec::new(),
                                 };
                                 reconnect_now = true;
+                            }
+                        }
+                        ServerSignal::StunEndpoints {
+                            stun_tertiary_port: t_port,
+                            stun_alt_ip: alt_ip,
+                            observed_tcp_port: tcp_port,
+                        } => {
+                            stun_tertiary_port = t_port;
+                            stun_alt_ip = alt_ip;
+                            observed_tcp_port = tcp_port;
+                            if !did_tri_stun && (stun_tertiary_port > 0 || stun_alt_ip.is_some()) {
+                                did_tri_stun = true;
+                                if let Some(ref u) = warm_udp {
+                                    let tri = probe_stun_nat(
+                                        u,
+                                        server_peer_addr.ip(),
+                                        stun_primary_port,
+                                        stun_secondary_port,
+                                        stun_tertiary_port,
+                                        stun_alt_ip.as_deref(),
+                                    )
+                                    .await;
+                                    if tri.probes_succeeded > 0 {
+                                        nat_probe = tri;
+                                        public_udp_addr =
+                                            nat_probe.public_udp_addr.map(format_sockaddr_string);
+                                        nat_type = nat_probe.nat_type;
+                                        let cap_sig = build_nat_capabilities_signal(
+                                            &nat_probe,
+                                            &upnp_mapped_addr,
+                                            &observed_ip_str,
+                                            observed_tcp_port,
+                                        );
+                                        let _ = send_signal_msg(stream.as_mut(), &cap_sig).await;
+                                        let snap = settings.snapshot();
+                                        let hb = ClientSignal::Heartbeat {
+                                            host_enabled: snap.host_enabled,
+                                            udp_local_port: u.local_addr().port(),
+                                            public_udp_addr: upnp_mapped_addr
+                                                .clone()
+                                                .or_else(|| public_udp_addr.clone()),
+                                            nat_type: if upnp_mapped_addr.is_some() {
+                                                NatType::OpenOrCone
+                                            } else {
+                                                nat_type
+                                            },
+                                        };
+                                        let _ = send_signal_msg(stream.as_mut(), &hb).await;
+                                        let mut st = status_out.write();
+                                        st.nat_type = if upnp_mapped_addr.is_some() {
+                                            NatType::OpenOrCone
+                                        } else {
+                                            nat_type
+                                        };
+                                        st.status_text = format!(
+                                            "已上线{} · {}",
+                                            if snap.service_use_tls { " (TLS)" } else { "" },
+                                            format_nat_status_label(&nat_probe, &upnp_mapped_addr)
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        ServerSignal::PeerFreshCandidates {
+                            session_token,
+                            public_udp_addr: p_v4,
+                            public_udp_v6_addr: p_v6,
+                            nat_port_delta: p_delta,
+                            nat_port_random: p_rand,
+                            local_udp_addrs: p_locals,
+                            ..
+                        } => {
+                            active_trickle_txs.retain(|_, tx| !tx.is_closed());
+                            if let Some(tx) = active_trickle_txs.get(&session_token) {
+                                let upd = TrickleCandidateUpdate {
+                                    public_udp_addr: p_v4.as_deref().and_then(parse_udp_endpoint),
+                                    public_udp_v6_addr: p_v6.as_deref().and_then(parse_udp_endpoint),
+                                    port_delta: p_delta,
+                                    port_random: p_rand,
+                                    local_udp_addrs: p_locals
+                                        .iter()
+                                        .filter_map(|s| parse_udp_endpoint(s))
+                                        .collect(),
+                                };
+                                let _ = tx.send(upd);
+                            }
+                        }
+                        ServerSignal::NatPunchPlan {
+                            session_token,
+                            role,
+                            peer_device_id,
+                            peer_name,
+                            strategy,
+                            punch_delay_ms,
+                            parallel_relay_ready,
+                            relay_port,
+                            punch_timeout_ms,
+                            peer_nat_type,
+                            peer_nat_port_delta,
+                            peer_nat_port_random,
+                            peer_public_udp_addr,
+                            peer_public_udp_v6_addr,
+                            peer_public_tcp_addr,
+                            peer_local_udp_addrs,
+                            peer_local_tcp_addrs,
+                            same_account,
+                            account_auth_token,
+                        } => {
+                            let taken_udp = warm_udp.take().or_else(|| {
+                                PreparedUdpSocket::bind(true)
+                                    .or_else(|_| PreparedUdpSocket::bind(false))
+                                    .ok()
+                            });
+                            let cur_probe = nat_probe.clone();
+                            let cur_upnp = upnp_mapped_addr.clone();
+                            let stun_targets = build_stun_targets(
+                                server_peer_addr.ip(),
+                                stun_primary_port,
+                                stun_secondary_port,
+                                stun_tertiary_port,
+                                stun_alt_ip.as_deref(),
+                            );
+
+                            // Immediately re-arm a fresh warm UDP socket for subsequent sessions
+                            warm_udp = PreparedUdpSocket::bind(true)
+                                .or_else(|_| PreparedUdpSocket::bind(false))
+                                .ok();
+                            upnp_mapped_addr = None;
+                            if let Some(ref u) = warm_udp {
+                                let lport = u.local_addr().port();
+                                let tx_u = upnp_tx.clone();
+                                tokio::spawn(async move {
+                                    let mapped = try_map_router_port(
+                                        lport,
+                                        false,
+                                        3600,
+                                        Duration::from_millis(1200),
+                                    )
+                                    .await
+                                    .map(|r| format_sockaddr_string(r.external_addr));
+                                    let _ = tx_u.send(mapped);
+                                });
+                            }
+
+                            let (trickle_tx, trickle_rx) = mpsc::unbounded_channel();
+                            active_trickle_txs.retain(|_, tx| !tx.is_closed());
+                            active_trickle_txs.insert(session_token.clone(), trickle_tx);
+
+                            let timeout =
+                                Duration::from_millis((punch_timeout_ms as u64).clamp(2000, 12_000));
+                            let sig_tx = internal_tx.clone();
+                            let svc_host = cfg.service_host.clone();
+                            let rport = if relay_port > 0 {
+                                relay_port
+                            } else {
+                                cfg.service_relay_port
+                            };
+
+                            if parallel_relay_ready {
+                                // Phase 2: Instant Relay TCP (~150 ms) + Background P2P Hot-Upgrade!
+                                let (upgrade_tx, upgrade_rx) = mpsc::unbounded_channel();
+                                let tok_bg = session_token.clone();
+                                let sig_bg = sig_tx.clone();
+                                tokio::spawn(async move {
+                                    if let Some(upg) = execute_nat_punch_plan(
+                                        taken_udp,
+                                        tok_bg.clone(),
+                                        strategy,
+                                        punch_delay_ms,
+                                        cur_probe,
+                                        cur_upnp,
+                                        peer_nat_type,
+                                        peer_nat_port_delta,
+                                        peer_nat_port_random,
+                                        peer_public_udp_addr,
+                                        peer_public_udp_v6_addr,
+                                        peer_public_tcp_addr,
+                                        peer_local_udp_addrs,
+                                        peer_local_tcp_addrs,
+                                        stun_targets,
+                                        trickle_rx,
+                                        sig_bg.clone(),
+                                        timeout,
+                                    )
+                                    .await
+                                    {
+                                        let _ = sig_bg.send(ClientSignal::PunchResult {
+                                            session_token: tok_bg,
+                                            succeeded: true,
+                                        });
+                                        let _ = upgrade_tx.send(upg);
+                                    }
+                                });
+
+                                if role == "host" {
+                                    let host_tx = incoming_host_tx.clone();
+                                    tokio::spawn(async move {
+                                        match dial_relay_socket(
+                                            &svc_host,
+                                            rport,
+                                            RelayRole::Host,
+                                            &session_token,
+                                        )
+                                        .await
+                                        {
+                                            Ok(tcp) => {
+                                                let _ = host_tx.send(
+                                                    IncomingRendezvousTransport::TcpRelay {
+                                                        stream: tcp,
+                                                        peer_name,
+                                                        same_account,
+                                                        account_auth_token,
+                                                        upgrade_rx: Some(upgrade_rx),
+                                                    },
+                                                );
+                                            }
+                                            Err(e) => {
+                                                tracing::warn!(
+                                                    error = %e,
+                                                    "Host parallel relay dial failed"
+                                                );
+                                            }
+                                        }
+                                    });
+                                } else if let Some(reply) = pending_connects.remove(&peer_device_id)
+                                {
+                                    tokio::spawn(async move {
+                                        let res = dial_relay_socket(
+                                            &svc_host,
+                                            rport,
+                                            RelayRole::Client,
+                                            &session_token,
+                                        )
+                                        .await
+                                        .map(|stream| OutgoingRendezvousTransport::TcpRelay {
+                                            stream,
+                                            peer_name,
+                                            same_account,
+                                            account_auth_token,
+                                            upgrade_rx: Some(upgrade_rx),
+                                        });
+                                        let _ = reply.send(res);
+                                    });
+                                }
+                            } else if role == "host" {
+                                let host_tx = incoming_host_tx.clone();
+                                tokio::spawn(async move {
+                                    match execute_nat_punch_plan(
+                                        taken_udp,
+                                        session_token.clone(),
+                                        strategy,
+                                        punch_delay_ms,
+                                        cur_probe,
+                                        cur_upnp,
+                                        peer_nat_type,
+                                        peer_nat_port_delta,
+                                        peer_nat_port_random,
+                                        peer_public_udp_addr,
+                                        peer_public_udp_v6_addr,
+                                        peer_public_tcp_addr,
+                                        peer_local_udp_addrs,
+                                        peer_local_tcp_addrs,
+                                        stun_targets,
+                                        trickle_rx,
+                                        sig_tx.clone(),
+                                        timeout,
+                                    )
+                                    .await
+                                    {
+                                        Some(HotUpgradeTransport::P2pUdp {
+                                            channel, label, ..
+                                        }) => {
+                                            let _ = sig_tx.send(ClientSignal::PunchResult {
+                                                session_token,
+                                                succeeded: true,
+                                            });
+                                            let _ = host_tx.send(IncomingRendezvousTransport::Udp {
+                                                channel,
+                                                peer_name,
+                                                label,
+                                                same_account,
+                                                account_auth_token,
+                                            });
+                                        }
+                                        Some(HotUpgradeTransport::P2pTcp {
+                                            stream, label, ..
+                                        }) => {
+                                            let _ = sig_tx.send(ClientSignal::PunchResult {
+                                                session_token,
+                                                succeeded: true,
+                                            });
+                                            let _ =
+                                                host_tx.send(IncomingRendezvousTransport::P2pTcp {
+                                                    stream,
+                                                    peer_name,
+                                                    label,
+                                                    same_account,
+                                                    account_auth_token,
+                                                });
+                                        }
+                                        None => {
+                                            let _ = sig_tx.send(ClientSignal::FallbackToRelay {
+                                                session_token,
+                                            });
+                                        }
+                                    }
+                                });
+                            } else if let Some(reply) = pending_connects.remove(&peer_device_id) {
+                                let (fallback_tx, fallback_rx) = oneshot::channel();
+                                active_client_tokens.insert(session_token.clone(), fallback_tx);
+                                tokio::spawn(async move {
+                                    match execute_nat_punch_plan(
+                                        taken_udp,
+                                        session_token.clone(),
+                                        strategy,
+                                        punch_delay_ms,
+                                        cur_probe,
+                                        cur_upnp,
+                                        peer_nat_type,
+                                        peer_nat_port_delta,
+                                        peer_nat_port_random,
+                                        peer_public_udp_addr,
+                                        peer_public_udp_v6_addr,
+                                        peer_public_tcp_addr,
+                                        peer_local_udp_addrs,
+                                        peer_local_tcp_addrs,
+                                        stun_targets,
+                                        trickle_rx,
+                                        sig_tx.clone(),
+                                        timeout,
+                                    )
+                                    .await
+                                    {
+                                        Some(HotUpgradeTransport::P2pUdp {
+                                            channel, label, ..
+                                        }) => {
+                                            let _ = sig_tx.send(ClientSignal::PunchResult {
+                                                session_token,
+                                                succeeded: true,
+                                            });
+                                            let _ = reply.send(Ok(
+                                                OutgoingRendezvousTransport::Udp {
+                                                    channel,
+                                                    peer_name,
+                                                    label,
+                                                    same_account,
+                                                    account_auth_token,
+                                                },
+                                            ));
+                                        }
+                                        Some(HotUpgradeTransport::P2pTcp {
+                                            stream, label, ..
+                                        }) => {
+                                            let _ = sig_tx.send(ClientSignal::PunchResult {
+                                                session_token,
+                                                succeeded: true,
+                                            });
+                                            let _ = reply.send(Ok(
+                                                OutgoingRendezvousTransport::P2pTcp {
+                                                    stream,
+                                                    peer_name,
+                                                    label,
+                                                    same_account,
+                                                    account_auth_token,
+                                                },
+                                            ));
+                                        }
+                                        None => {
+                                            let _ = sig_tx.send(ClientSignal::FallbackToRelay {
+                                                session_token,
+                                            });
+                                            match tokio::time::timeout(
+                                                Duration::from_secs(10),
+                                                fallback_rx,
+                                            )
+                                            .await
+                                            {
+                                                Ok(Ok(res)) => {
+                                                    let _ = reply.send(res);
+                                                }
+                                                _ => {
+                                                    let _ = reply.send(Err(
+                                                        "P2P 穿透与中继回退均超时".to_string(),
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                });
                             }
                         }
                         ServerSignal::AccountPeersUpdated { peers } => {
@@ -814,15 +1532,19 @@ async fn run_rendezvous_actor(
                                 .or_else(|_| PreparedUdpSocket::bind(false))
                                 .ok();
                             if let Some(u) = &warm_udp {
-                                let (p, n) = probe_stun_nat(
+                                let p = probe_stun_nat(
                                     u,
                                     server_peer_addr.ip(),
-                                    cfg.service_signal_port,
-                                    cfg.service_stun_secondary_port,
+                                    stun_primary_port,
+                                    stun_secondary_port,
+                                    stun_tertiary_port,
+                                    stun_alt_ip.as_deref(),
                                 )
                                 .await;
-                                public_udp_addr = p;
-                                nat_type = n;
+                                nat_probe = p;
+                                public_udp_addr =
+                                    nat_probe.public_udp_addr.map(format_sockaddr_string);
+                                nat_type = nat_probe.nat_type;
                             }
 
                             let timeout = Duration::from_millis((punch_timeout_ms as u64).clamp(1500, 6000));
@@ -841,6 +1563,7 @@ async fn run_rendezvous_actor(
                                             let _ = host_tx.send(IncomingRendezvousTransport::Udp {
                                                 channel: ch,
                                                 peer_name,
+                                                label: "P2P UDP".to_string(),
                                                 same_account,
                                                 account_auth_token,
                                             });
@@ -871,6 +1594,7 @@ async fn run_rendezvous_actor(
                                                 let _ = reply.send(Ok(OutgoingRendezvousTransport::Udp {
                                                     channel: ch,
                                                     peer_name,
+                                                    label: "P2P UDP".to_string(),
                                                     same_account,
                                                     account_auth_token,
                                                 }));
@@ -915,6 +1639,7 @@ async fn run_rendezvous_actor(
                                                 peer_name,
                                                 same_account,
                                                 account_auth_token,
+                                                upgrade_rx: None,
                                             });
                                         }
                                         Err(e) => {
@@ -935,6 +1660,7 @@ async fn run_rendezvous_actor(
                                                 peer_name,
                                                 same_account,
                                                 account_auth_token,
+                                                upgrade_rx: None,
                                             });
                                         let _ = reply.send(res);
                                     });

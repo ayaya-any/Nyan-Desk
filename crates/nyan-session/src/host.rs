@@ -4,7 +4,7 @@
 //! Media Foundation H.264 (HW-first + DRS) or TileDelta v2, dynamic-bitrate Opus / ADPCM audio,
 //! Win32 SendInput + Clipboard, and bidirectional FileTransferManager.
 
-use crate::rendezvous::IncomingRendezvousTransport;
+use crate::rendezvous::{HotUpgradeTransport, IncomingRendezvousTransport};
 use crate::settings::AppSettings;
 use chrono::Utc;
 use nyan_codec::{
@@ -16,6 +16,7 @@ use nyan_crypto::{
     Aes256GcmCipher, EcdhKeyPair,
 };
 use nyan_transport::{
+    perform_path_upgrade_handshake_tcp, perform_path_upgrade_handshake_udp,
     AdaptiveBitrateController, FileTransferManager, NetworkQualityGrade, ReliableUdpChannel,
     SecureConnection, SecureReader, SecureWriter,
 };
@@ -177,6 +178,7 @@ impl RemoteHostServer {
                                                     addr.ip().to_string(),
                                                     "TCP 直连".to_string(),
                                                     None,
+                                                    None,
                                                 );
                                             }
                                         }
@@ -215,6 +217,7 @@ impl RemoteHostServer {
                 match incoming {
                     IncomingRendezvousTransport::Udp {
                         channel,
+                        label,
                         same_account,
                         account_auth_token,
                         ..
@@ -225,12 +228,31 @@ impl RemoteHostServer {
                         } else {
                             None
                         };
-                        srv_rdv.spawn_udp_session(channel, peer_ip, "P2P UDP".to_string(), auth_tok);
+                        srv_rdv.spawn_udp_session(channel, peer_ip, label, auth_tok);
+                    }
+                    IncomingRendezvousTransport::P2pTcp {
+                        stream,
+                        label,
+                        same_account,
+                        account_auth_token,
+                        ..
+                    } => {
+                        let peer_ip = stream
+                            .peer_addr()
+                            .map(|a| a.ip().to_string())
+                            .unwrap_or_else(|_| "P2P".to_string());
+                        let auth_tok = if same_account {
+                            account_auth_token
+                        } else {
+                            None
+                        };
+                        srv_rdv.spawn_tcp_session(stream, peer_ip, label, auth_tok, None);
                     }
                     IncomingRendezvousTransport::TcpRelay {
                         stream,
                         same_account,
                         account_auth_token,
+                        upgrade_rx,
                         ..
                     } => {
                         let peer_ip = stream
@@ -242,7 +264,13 @@ impl RemoteHostServer {
                         } else {
                             None
                         };
-                        srv_rdv.spawn_tcp_session(stream, peer_ip, "加密中继".to_string(), auth_tok);
+                        srv_rdv.spawn_tcp_session(
+                            stream,
+                            peer_ip,
+                            "加密中继".to_string(),
+                            auth_tok,
+                            upgrade_rx,
+                        );
                     }
                 }
             }
@@ -295,11 +323,19 @@ impl RemoteHostServer {
         peer_ip: String,
         transport_label: String,
         same_account_token: Option<String>,
+        upgrade_rx: Option<mpsc::UnboundedReceiver<HotUpgradeTransport>>,
     ) {
         let Ok((reader, writer)) = SecureConnection::from_tcp(stream) else {
             return;
         };
-        self.spawn_session(reader, writer, peer_ip, transport_label, same_account_token);
+        self.spawn_session(
+            reader,
+            writer,
+            peer_ip,
+            transport_label,
+            same_account_token,
+            upgrade_rx,
+        );
     }
 
     fn spawn_udp_session(
@@ -310,7 +346,14 @@ impl RemoteHostServer {
         same_account_token: Option<String>,
     ) {
         let (reader, writer) = SecureConnection::from_udp(channel);
-        self.spawn_session(reader, writer, peer_ip, transport_label, same_account_token);
+        self.spawn_session(
+            reader,
+            writer,
+            peer_ip,
+            transport_label,
+            same_account_token,
+            None,
+        );
     }
 
     fn spawn_session(
@@ -320,6 +363,7 @@ impl RemoteHostServer {
         peer_ip: String,
         transport_label: String,
         same_account_token: Option<String>,
+        upgrade_rx: Option<mpsc::UnboundedReceiver<HotUpgradeTransport>>,
     ) {
         let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
         let settings = self.settings.clone();
@@ -334,6 +378,7 @@ impl RemoteHostServer {
                 peer_ip,
                 transport_label,
                 same_account_token,
+                upgrade_rx,
                 settings,
                 sessions,
                 approval_tx,
@@ -351,6 +396,7 @@ async fn run_host_client_session(
     peer_ip: String,
     transport_label: String,
     same_account_token: Option<String>,
+    mut upgrade_rx: Option<mpsc::UnboundedReceiver<HotUpgradeTransport>>,
     settings: AppSettings,
     sessions: Arc<RwLock<HashMap<u64, ActiveSessionEntry>>>,
     approval_tx: mpsc::UnboundedSender<ApprovalRequest>,
@@ -1198,6 +1244,125 @@ async fn run_host_client_session(
                         "主机已主动断开连接".as_bytes().to_vec(),
                     );
                     break;
+                }
+            }
+            maybe_upg = async {
+                match upgrade_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                upgrade_rx = None;
+                if let Some(upg) = maybe_upg {
+                    match upg {
+                        HotUpgradeTransport::P2pUdp {
+                            channel,
+                            epoch,
+                            session_token,
+                            label,
+                        } => {
+                            match perform_path_upgrade_handshake_udp(
+                                channel,
+                                &keys.auth_key,
+                                epoch,
+                                true,
+                                &session_token,
+                                Duration::from_secs(3),
+                            )
+                            .await
+                            {
+                                Ok((udp_rx, udp_tx, leftover, new_keys)) => {
+                                    if let (Ok(send_c), Ok(recv_c)) = (
+                                        Aes256GcmCipher::new(&new_keys.s2c_key, &new_keys.s2c_salt),
+                                        Aes256GcmCipher::new(&new_keys.c2s_key, &new_keys.c2s_salt),
+                                    ) {
+                                        let new_peer_ip = udp_tx.peer_addr().ip().to_string();
+                                        reader.hot_swap_to_udp(
+                                            udp_rx,
+                                            udp_tx.clone(),
+                                            recv_c,
+                                            leftover,
+                                        );
+                                        if writer.hot_swap_to_udp(udp_tx, send_c).is_ok() {
+                                            let want_fec = snap.udp_fec_datagrams_enabled
+                                                && peer_caps.read().is_some_and(|pc| {
+                                                    (pc.decode_caps & CODEC_CAP_UDP_MEDIA_DATAGRAM) != 0
+                                                        && (pc.flags & CODEC_CAP_FLAG_ENABLE_UDP_FEC) != 0
+                                                });
+                                            writer.enable_udp_media_datagrams(want_fec);
+                                            udp_fec_active.store(want_fec, Ordering::Relaxed);
+                                            force_keyframe.store(true, Ordering::Release);
+                                            let mut inf = info_arc.write();
+                                            inf.peer_ip = new_peer_ip;
+                                            inf.transport_label = format!("{label} · 热升级");
+                                            inf.udp_fec_active = writer.udp_media_datagrams_enabled();
+                                            tracing::info!(
+                                                session_id,
+                                                label = %inf.transport_label,
+                                                udp_fec = inf.udp_fec_active,
+                                                "Host seamlessly hot-upgraded Relay -> P2P UDP"
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        session_id,
+                                        error = %e,
+                                        "Host P2P UDP hot-upgrade handshake failed; staying on Relay"
+                                    );
+                                }
+                            }
+                        }
+                        HotUpgradeTransport::P2pTcp {
+                            stream,
+                            epoch,
+                            session_token,
+                            label,
+                        } => {
+                            match perform_path_upgrade_handshake_tcp(
+                                stream,
+                                &keys.auth_key,
+                                epoch,
+                                true,
+                                &session_token,
+                                Duration::from_secs(3),
+                            )
+                            .await
+                            {
+                                Ok((tcp_stream, new_keys)) => {
+                                    if let (Ok(peer_a), Ok(send_c), Ok(recv_c)) = (
+                                        tcp_stream.peer_addr(),
+                                        Aes256GcmCipher::new(&new_keys.s2c_key, &new_keys.s2c_salt),
+                                        Aes256GcmCipher::new(&new_keys.c2s_key, &new_keys.c2s_salt),
+                                    ) {
+                                        let (r_half, w_half) = tcp_stream.into_split();
+                                        reader.hot_swap_to_tcp(r_half, recv_c);
+                                        if writer.hot_swap_to_tcp(w_half, peer_a, send_c).is_ok() {
+                                            udp_fec_active.store(false, Ordering::Relaxed);
+                                            force_keyframe.store(true, Ordering::Release);
+                                            let mut inf = info_arc.write();
+                                            inf.peer_ip = peer_a.ip().to_string();
+                                            inf.transport_label = format!("{label} · 热升级");
+                                            inf.udp_fec_active = false;
+                                            tracing::info!(
+                                                session_id,
+                                                label = %inf.transport_label,
+                                                "Host seamlessly hot-upgraded Relay -> P2P TCP"
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        session_id,
+                                        error = %e,
+                                        "Host P2P TCP hot-upgrade handshake failed; staying on Relay"
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
             }
             _ = maint_tick.tick() => {

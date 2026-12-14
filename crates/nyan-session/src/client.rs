@@ -8,7 +8,7 @@
 //! - Decodes Opus (with PLC on lost sequence numbers) or IMA-ADPCM into bounded-latency WASAPI player.
 //! - Bidirectional clipboard & `FileTransferManager` with progress notifications.
 
-use crate::rendezvous::{OutgoingRendezvousTransport, RendezvousClient};
+use crate::rendezvous::{HotUpgradeTransport, OutgoingRendezvousTransport, RendezvousClient};
 use crate::settings::{AppSettings, TofuCheckResult};
 use nyan_codec::{
     decode_ima_adpcm_stereo, OpusStereoDecoder, PixelRect, TileDeltaDecoder, VideoDecoder,
@@ -19,8 +19,8 @@ use nyan_crypto::{
     verify_ecdsa_p256_challenge, Aes256GcmCipher, EcdhKeyPair,
 };
 use nyan_transport::{
-    FileTransferManager, NetworkQualityGrade, SecureConnection, SecureReader, SecureWriter,
-    TransferProgress,
+    perform_path_upgrade_handshake_tcp, perform_path_upgrade_handshake_udp, FileTransferManager,
+    NetworkQualityGrade, SecureConnection, SecureReader, SecureWriter, TransferProgress,
 };
 use nyan_win_input::ClipboardBridge;
 use nyan_win_media::{probe_hardware_video_caps, MfVideoDecoder, WasapiAudioPlayer};
@@ -351,12 +351,21 @@ async fn run_client_session(
         ping_ui();
     };
 
-    // 1. Establish underlying transport (Direct TCP, P2P UDP, or TCP Relay)
-    let (mut reader, writer, transport_label, same_account_token, record_host, record_port): (
+    // 1. Establish underlying transport (Direct TCP, P2P UDP, P2P TCP, or TCP Relay + background hot-upgrade)
+    let (
+        mut reader,
+        writer,
+        transport_label,
+        same_account_token,
+        mut upgrade_rx,
+        record_host,
+        record_port,
+    ): (
         SecureReader,
         SecureWriter,
         String,
         Option<String>,
+        Option<mpsc::UnboundedReceiver<HotUpgradeTransport>>,
         String,
         u16,
     ) = match target {
@@ -366,7 +375,7 @@ async fn run_client_session(
             ping_ui();
             match tokio::time::timeout(Duration::from_secs(8), TcpStream::connect((host.as_str(), port))).await {
                 Ok(Ok(tcp)) => match SecureConnection::from_tcp(tcp) {
-                    Ok((r, w)) => (r, w, "TCP 直连".to_string(), None, host, port),
+                    Ok((r, w)) => (r, w, "TCP 直连".to_string(), None, None, host, port),
                     Err(e) => {
                         set_disconnected(format!("建立连接失败: {e}"));
                         return;
@@ -396,23 +405,46 @@ async fn run_client_session(
             match rdv.connect_device(device_id.clone(), prefer_p2p).await {
                 Ok(OutgoingRendezvousTransport::Udp {
                     channel,
+                    label,
                     same_account,
                     account_auth_token,
                     ..
                 }) => {
                     let (r, w) = SecureConnection::from_udp(channel);
                     let tok = if same_account { account_auth_token } else { None };
-                    (r, w, "P2P UDP".to_string(), tok, device_id, 0)
+                    (r, w, label, tok, None, device_id, 0)
                 }
-                Ok(OutgoingRendezvousTransport::TcpRelay {
+                Ok(OutgoingRendezvousTransport::P2pTcp {
                     stream,
+                    label,
                     same_account,
                     account_auth_token,
                     ..
                 }) => match SecureConnection::from_tcp(stream) {
                     Ok((r, w)) => {
                         let tok = if same_account { account_auth_token } else { None };
-                        (r, w, "加密中继".to_string(), tok, device_id, 0)
+                        (r, w, label, tok, None, device_id, 0)
+                    }
+                    Err(e) => {
+                        set_disconnected(format!("建立 P2P TCP 通道失败: {e}"));
+                        return;
+                    }
+                },
+                Ok(OutgoingRendezvousTransport::TcpRelay {
+                    stream,
+                    same_account,
+                    account_auth_token,
+                    upgrade_rx,
+                    ..
+                }) => match SecureConnection::from_tcp(stream) {
+                    Ok((r, w)) => {
+                        let tok = if same_account { account_auth_token } else { None };
+                        let lbl = if upgrade_rx.is_some() {
+                            "加密中继 (后台穿透升级中...)".to_string()
+                        } else {
+                            "加密中继".to_string()
+                        };
+                        (r, w, lbl, tok, upgrade_rx, device_id, 0)
                     }
                     Err(e) => {
                         set_disconnected(format!("建立中继通道失败: {e}"));
@@ -900,6 +932,133 @@ async fn run_client_session(
                 {
                     if let Some(text) = clipboard.poll_changed_text() {
                         let _ = writer.send_frame(MsgType::ClipboardText, text.into_bytes());
+                    }
+                }
+            }
+            maybe_upg = async {
+                match upgrade_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                upgrade_rx = None;
+                match maybe_upg {
+                    Some(HotUpgradeTransport::P2pUdp {
+                        channel,
+                        epoch,
+                        session_token,
+                        label,
+                    }) => {
+                        match perform_path_upgrade_handshake_udp(
+                            channel,
+                            &keys.auth_key,
+                            epoch,
+                            false,
+                            &session_token,
+                            Duration::from_secs(3),
+                        )
+                        .await
+                        {
+                            Ok((udp_rx, udp_tx, leftover, new_keys)) => {
+                                if let (Ok(send_c), Ok(recv_c)) = (
+                                    Aes256GcmCipher::new(&new_keys.c2s_key, &new_keys.c2s_salt),
+                                    Aes256GcmCipher::new(&new_keys.s2c_key, &new_keys.s2c_salt),
+                                ) {
+                                    reader.hot_swap_to_udp(
+                                        udp_rx,
+                                        udp_tx.clone(),
+                                        recv_c,
+                                        leftover,
+                                    );
+                                    if writer.hot_swap_to_udp(udp_tx, send_c).is_ok() {
+                                        let want_fec = cap_udp_fec
+                                            && host_caps.is_some_and(|hc| {
+                                                (hc.encode_caps & CODEC_CAP_UDP_MEDIA_DATAGRAM) != 0
+                                                    && (hc.flags & CODEC_CAP_FLAG_ENABLE_UDP_FEC) != 0
+                                            });
+                                        writer.enable_udp_media_datagrams(want_fec);
+                                        let _ = writer.send_frame(MsgType::RequestKeyframe, Vec::new());
+                                        {
+                                            let mut tel = telemetry.write();
+                                            tel.transport_label = format!("{label} · 热升级");
+                                            tel.udp_fec_active = writer.udp_media_datagrams_enabled();
+                                        }
+                                        ping_ui();
+                                        tracing::info!(
+                                            label = %label,
+                                            udp_fec = writer.udp_media_datagrams_enabled(),
+                                            "Client seamlessly hot-upgraded Relay -> P2P UDP"
+                                        );
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    error = %e,
+                                    "Client P2P UDP hot-upgrade handshake failed; staying on Relay"
+                                );
+                                telemetry.write().transport_label = "加密中继".to_string();
+                                ping_ui();
+                            }
+                        }
+                    }
+                    Some(HotUpgradeTransport::P2pTcp {
+                        stream,
+                        epoch,
+                        session_token,
+                        label,
+                    }) => {
+                        match perform_path_upgrade_handshake_tcp(
+                            stream,
+                            &keys.auth_key,
+                            epoch,
+                            false,
+                            &session_token,
+                            Duration::from_secs(3),
+                        )
+                        .await
+                        {
+                            Ok((tcp_stream, new_keys)) => {
+                                if let (Ok(peer_a), Ok(send_c), Ok(recv_c)) = (
+                                    tcp_stream.peer_addr(),
+                                    Aes256GcmCipher::new(&new_keys.c2s_key, &new_keys.c2s_salt),
+                                    Aes256GcmCipher::new(&new_keys.s2c_key, &new_keys.s2c_salt),
+                                ) {
+                                    let (r_half, w_half) = tcp_stream.into_split();
+                                    reader.hot_swap_to_tcp(r_half, recv_c);
+                                    if writer.hot_swap_to_tcp(w_half, peer_a, send_c).is_ok() {
+                                        let _ = writer.send_frame(MsgType::RequestKeyframe, Vec::new());
+                                        {
+                                            let mut tel = telemetry.write();
+                                            tel.transport_label = format!("{label} · 热升级");
+                                            tel.udp_fec_active = false;
+                                        }
+                                        ping_ui();
+                                        tracing::info!(
+                                            label = %label,
+                                            "Client seamlessly hot-upgraded Relay -> P2P TCP"
+                                        );
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    error = %e,
+                                    "Client P2P TCP hot-upgrade handshake failed; staying on Relay"
+                                );
+                                telemetry.write().transport_label = "加密中继".to_string();
+                                ping_ui();
+                            }
+                        }
+                    }
+                    None => {
+                        // Background P2P punch finished without upgrading; clean up label
+                        let mut tel = telemetry.write();
+                        if tel.transport_label.contains("后台穿透") {
+                            tel.transport_label = "加密中继".to_string();
+                            drop(tel);
+                            ping_ui();
+                        }
                     }
                 }
             }
