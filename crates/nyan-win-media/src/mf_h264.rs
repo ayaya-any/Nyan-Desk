@@ -48,6 +48,10 @@ impl VideoEncoder for MfH264Encoder {
         self.0.set_render_scale(scale);
     }
 
+    fn set_dynamic_quality(&mut self, quality_level: u8) {
+        self.0.set_dynamic_quality(quality_level);
+    }
+
     fn reset(&mut self) {
         self.0.reset();
     }

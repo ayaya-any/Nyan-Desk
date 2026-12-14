@@ -31,7 +31,7 @@ use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncH264CABACEnable, CODECAPI_AVEncMPVDefaultBPictureCount,
     CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame,
     CODECAPI_AVEncVideoGradualIntraRefresh, CODECAPI_AVEncVideoLTRBufferControl,
-    CODECAPI_AVLowLatencyMode, eAVEncCommonRateControlMode_CBR,
+    CODECAPI_AVEncVideoMaxQP, CODECAPI_AVLowLatencyMode, eAVEncCommonRateControlMode_CBR,
     eAVEncCommonRateControlMode_PeakConstrainedVBR, eAVEncH264VProfile_Main,
     eAVEncH265VProfile_Main_420_8, ICodecAPI, IMFActivate, IMFMediaBuffer, IMFMediaEventGenerator,
     IMFMediaType, IMFSample, IMFTransform, METransformHaveOutput, METransformNeedInput,
@@ -319,6 +319,8 @@ pub struct MfVideoEncoder {
     render_scale: f32,
     target_bitrate_bps: u32,
     applied_bitrate_bps: u32,
+    dynamic_quality_level: u8,
+    applied_quality_level: u8,
     last_timestamp_ms: i64,
     frame_counter: u64,
 
@@ -363,6 +365,8 @@ impl MfVideoEncoder {
             render_scale: 1.0,
             target_bitrate_bps: 3_000_000,
             applied_bitrate_bps: 0,
+            dynamic_quality_level: 85,
+            applied_quality_level: 0,
             last_timestamp_ms: 0,
             frame_counter: 0,
             cpu_yuv_buf: Vec::new(),
@@ -748,6 +752,8 @@ impl MfVideoEncoder {
         self.codec_api = codec_api;
         self.mft = Some(mft);
         self.applied_bitrate_bps = self.target_bitrate_bps;
+        self.applied_quality_level = 0;
+        self.apply_dynamic_quality_if_needed();
 
         tracing::info!(
             label = %self.encoder_label,
@@ -785,6 +791,7 @@ impl MfVideoEncoder {
             return;
         }
         if let Some(api) = &self.codec_api {
+            let vbv_div = if self.dynamic_quality_level < 60 { 24 } else { 16 };
             unsafe {
                 set_codec_u32(api, &CODECAPI_AVEncCommonMeanBitRate, self.target_bitrate_bps);
                 set_codec_u32(
@@ -795,10 +802,47 @@ impl MfVideoEncoder {
                 set_codec_u32(
                     api,
                     &CODECAPI_AVEncCommonBufferSize,
-                    (self.target_bitrate_bps / 16).clamp(16_384, 512_000),
+                    (self.target_bitrate_bps / vbv_div).clamp(12_288, 512_000),
                 );
             }
             self.applied_bitrate_bps = self.target_bitrate_bps;
+        }
+    }
+
+    fn apply_dynamic_quality_if_needed(&mut self) {
+        if self.applied_quality_level != 0
+            && self.dynamic_quality_level.abs_diff(self.applied_quality_level) < 6
+        {
+            return;
+        }
+        if let Some(api) = &self.codec_api {
+            let q = self.dynamic_quality_level as u32;
+            let q_vs_speed = if q >= 80 {
+                30u32
+            } else if q >= 60 {
+                20u32
+            } else if q >= 40 {
+                10u32
+            } else {
+                0u32
+            };
+            // Higher MaxQP under weak network allows immediate low-latency compression without stalls
+            let max_qp = 51u32
+                .saturating_sub((q.saturating_sub(15) * 18) / 85)
+                .clamp(32, 50);
+            let vbv_div = if q < 60 { 24 } else { 16 };
+            unsafe {
+                set_codec_u32(api, &CODECAPI_AVEncCommonQualityVsSpeed, q_vs_speed);
+                if api.IsSupported(&CODECAPI_AVEncVideoMaxQP).is_ok() {
+                    set_codec_u32(api, &CODECAPI_AVEncVideoMaxQP, max_qp);
+                }
+                set_codec_u32(
+                    api,
+                    &CODECAPI_AVEncCommonBufferSize,
+                    (self.target_bitrate_bps / vbv_div).clamp(12_288, 512_000),
+                );
+            }
+            self.applied_quality_level = self.dynamic_quality_level;
         }
     }
 
@@ -1091,7 +1135,7 @@ impl VideoEncoder for MfVideoEncoder {
     }
 
     fn set_render_scale(&mut self, scale: f32) {
-        let clamped = scale.clamp(0.50, 1.0);
+        let clamped = scale.clamp(0.375, 1.0);
         if (clamped - self.render_scale).abs() >= 0.04 {
             self.render_scale = clamped;
             if self.configured {
@@ -1101,6 +1145,13 @@ impl VideoEncoder for MfVideoEncoder {
                     self.rebuild_pipeline();
                 }
             }
+        }
+    }
+
+    fn set_dynamic_quality(&mut self, quality_level: u8) {
+        self.dynamic_quality_level = quality_level.clamp(15, 100);
+        if self.configured {
+            self.apply_dynamic_quality_if_needed();
         }
     }
 

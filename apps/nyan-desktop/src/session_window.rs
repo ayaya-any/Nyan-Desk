@@ -31,10 +31,12 @@ use gpui_kit::{
     Bounds, size, px,
 };
 use nyan_session::{
-    ClientConnectionState, ClientTelemetrySnapshot, ConnectionTarget, RemoteClientSession,
+    ClientConnectionState, ClientTelemetrySnapshot, ConnectionTarget, NetworkQualityGrade,
+    RemoteClientSession,
 };
 use nyan_wire::{
-    MouseAction, MouseEventMsg, QualityPreset, SessionConfigMsg, SpecialKeyAction, VideoCodecType,
+    DynamicQualityMode, MouseAction, MouseEventMsg, QualityPreset, SessionConfigMsg,
+    SpecialKeyAction, VideoCodecType,
 };
 use parking_lot::Mutex;
 use std::path::PathBuf;
@@ -53,6 +55,9 @@ actions!(
         ToggleHybridStill,
         TogglePrefer444,
         ToggleUdpFec,
+        DynamicQualityBalanced,
+        DynamicQualityLatencyFirst,
+        DynamicQualityOff,
         QualitySmooth,
         QualityBalanced,
         QualityHigh,
@@ -197,14 +202,21 @@ impl RemoteSessionWindow {
         hybrid_still: bool,
         prefer_444: bool,
         udp_fec: bool,
+        dq_mode: DynamicQualityMode,
         cx: &mut Context<Self>,
     ) {
         self.telemetry.auto_select_codec = auto_select;
         self.telemetry.hybrid_still_enabled = hybrid_still;
         self.telemetry.prefer_hevc_444 = prefer_444;
         self.telemetry.udp_fec_enabled = udp_fec;
-        self.session
-            .update_capabilities(auto_select, hybrid_still, prefer_444, udp_fec);
+        self.telemetry.dynamic_quality_mode = dq_mode;
+        self.session.update_capabilities(
+            auto_select,
+            hybrid_still,
+            prefer_444,
+            udp_fec,
+            dq_mode,
+        );
         cx.notify();
     }
 
@@ -397,22 +409,37 @@ impl RemoteSessionWindow {
         } else {
             tel.active_codec.label().to_string()
         };
+        let scale_badge = if tel.dynamic_quality_mode != DynamicQualityMode::Off
+            && tel.render_scale_pct < 98
+        {
+            format!(" · 动态降质 {}%", tel.render_scale_pct)
+        } else {
+            String::new()
+        };
         let metrics_label = format!(
-            "{} · {} · {:.0} FPS · {} ms · {:.2} Mbps · {}×{}",
+            "{} · {} · {:.0} FPS · {} ms · {:.2} Mbps · {}×{}{}",
             transport_badge,
             codec_badge,
             tel.fps,
             tel.rtt_ms,
             tel.recv_mbps,
             tel.frame_width,
-            tel.frame_height
+            tel.frame_height,
+            scale_badge,
         );
+        let metrics_tag = match tel.network_grade {
+            NetworkQualityGrade::Critical | NetworkQualityGrade::Poor => {
+                Tag::warning().small().child(metrics_label)
+            }
+            _ => Tag::secondary().small().child(metrics_label),
+        };
 
         let cur_cfg = tel.config;
         let auto_codec = tel.auto_select_codec;
         let hybrid_still = tel.hybrid_still_enabled;
         let prefer_444 = tel.prefer_hevc_444;
         let udp_fec = tel.udp_fec_enabled;
+        let dq_mode = tel.dynamic_quality_mode;
         let monitors = tel.monitors.clone();
         let active_mon = tel.active_monitor;
         let is_muted = tel.muted;
@@ -432,11 +459,7 @@ impl RemoteSessionWindow {
                     .min_w_0()
                     .child(Icon::new(LucideIcon::Monitor).small())
                     .child(div().text_sm().font_semibold().truncate().child(peer_title))
-                    .child(
-                        Tag::secondary()
-                            .small()
-                            .child(metrics_label),
-                    ),
+                    .child(metrics_tag),
             )
             .child(
                 h_flex()
@@ -527,6 +550,23 @@ impl RemoteSessionWindow {
                                         "P2P UDP 零阻塞 + RS-FEC",
                                         udp_fec,
                                         Box::new(ToggleUdpFec),
+                                    )
+                                    .separator()
+                                    .label("动态画质调节（弱网保延时/帧率）")
+                                    .menu_with_check(
+                                        "均衡自适应 (推荐)",
+                                        dq_mode == DynamicQualityMode::Balanced,
+                                        Box::new(DynamicQualityBalanced),
+                                    )
+                                    .menu_with_check(
+                                        "低延时优先 (弱网迅速降质保帧率)",
+                                        dq_mode == DynamicQualityMode::LatencyFirst,
+                                        Box::new(DynamicQualityLatencyFirst),
+                                    )
+                                    .menu_with_check(
+                                        "关闭 (锁定原画与原生分辨率)",
+                                        dq_mode == DynamicQualityMode::Off,
+                                        Box::new(DynamicQualityOff),
                                     )
                                     .separator()
                                     .label("画质档位")
@@ -690,6 +730,7 @@ impl Render for RemoteSessionWindow {
                     t.hybrid_still_enabled,
                     t.prefer_hevc_444,
                     t.udp_fec_enabled,
+                    t.dynamic_quality_mode,
                     cx,
                 );
             }))
@@ -700,6 +741,7 @@ impl Render for RemoteSessionWindow {
                     t.hybrid_still_enabled,
                     t.prefer_hevc_444,
                     t.udp_fec_enabled,
+                    t.dynamic_quality_mode,
                     cx,
                 );
                 this.update_session_cfg(|c| c.preferred_codec = VideoCodecType::Av1, cx);
@@ -711,6 +753,7 @@ impl Render for RemoteSessionWindow {
                     t.hybrid_still_enabled,
                     t.prefer_hevc_444,
                     t.udp_fec_enabled,
+                    t.dynamic_quality_mode,
                     cx,
                 );
                 this.update_session_cfg(|c| c.preferred_codec = VideoCodecType::Hevc, cx);
@@ -722,6 +765,7 @@ impl Render for RemoteSessionWindow {
                     t.hybrid_still_enabled,
                     t.prefer_hevc_444,
                     t.udp_fec_enabled,
+                    t.dynamic_quality_mode,
                     cx,
                 );
                 this.update_session_cfg(|c| c.preferred_codec = VideoCodecType::H264, cx);
@@ -733,6 +777,7 @@ impl Render for RemoteSessionWindow {
                     t.hybrid_still_enabled,
                     t.prefer_hevc_444,
                     t.udp_fec_enabled,
+                    t.dynamic_quality_mode,
                     cx,
                 );
                 this.update_session_cfg(|c| c.preferred_codec = VideoCodecType::TileDelta, cx);
@@ -744,6 +789,7 @@ impl Render for RemoteSessionWindow {
                     !t.hybrid_still_enabled,
                     t.prefer_hevc_444,
                     t.udp_fec_enabled,
+                    t.dynamic_quality_mode,
                     cx,
                 );
             }))
@@ -754,6 +800,7 @@ impl Render for RemoteSessionWindow {
                     t.hybrid_still_enabled,
                     !t.prefer_hevc_444,
                     t.udp_fec_enabled,
+                    t.dynamic_quality_mode,
                     cx,
                 );
             }))
@@ -764,6 +811,40 @@ impl Render for RemoteSessionWindow {
                     t.hybrid_still_enabled,
                     t.prefer_hevc_444,
                     !t.udp_fec_enabled,
+                    t.dynamic_quality_mode,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|this, _: &DynamicQualityBalanced, _, cx| {
+                let t = &this.telemetry;
+                this.update_session_caps(
+                    t.auto_select_codec,
+                    t.hybrid_still_enabled,
+                    t.prefer_hevc_444,
+                    t.udp_fec_enabled,
+                    DynamicQualityMode::Balanced,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|this, _: &DynamicQualityLatencyFirst, _, cx| {
+                let t = &this.telemetry;
+                this.update_session_caps(
+                    t.auto_select_codec,
+                    t.hybrid_still_enabled,
+                    t.prefer_hevc_444,
+                    t.udp_fec_enabled,
+                    DynamicQualityMode::LatencyFirst,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|this, _: &DynamicQualityOff, _, cx| {
+                let t = &this.telemetry;
+                this.update_session_caps(
+                    t.auto_select_codec,
+                    t.hybrid_still_enabled,
+                    t.prefer_hevc_444,
+                    t.udp_fec_enabled,
+                    DynamicQualityMode::Off,
                     cx,
                 );
             }))

@@ -9,6 +9,7 @@ pub mod settings;
 pub use client::*;
 pub use host::*;
 pub use lan::*;
+pub use nyan_transport::NetworkQualityGrade;
 pub use nyan_win_media::{probe_hardware_video_caps, HardwareVideoCaps};
 pub use rendezvous::*;
 pub use settings::*;

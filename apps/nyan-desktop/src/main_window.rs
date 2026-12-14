@@ -35,8 +35,8 @@ use nyan_session::{
     RendezvousStatus, SettingsData, ThemePreference,
 };
 use nyan_wire::{
-    AudioCodecType, QualityPreset, SessionConfigMsg, SessionPermissions, VideoCodecType,
-    DEFAULT_LISTEN_PORT,
+    AudioCodecType, DynamicQualityMode, QualityPreset, SessionConfigMsg, SessionPermissions,
+    VideoCodecType, DEFAULT_LISTEN_PORT,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -1599,11 +1599,14 @@ impl MainWindow {
                     String::new()
                 };
                 let meta_tag = format!(
-                    "{}{} · {} ({}) · {} FPS · {} kbps · {}% · ↑{} ↓{} · {}s",
+                    "{}{} · {} ({}) · {} · {}(画质{}%) · {} FPS · {} kbps · {}% · ↑{} ↓{} · {}s",
                     s.transport_label,
                     fec_suffix,
                     s.encoder_label,
                     s.active_backend,
+                    s.network_grade.label_zh(),
+                    s.effective_quality.label_zh(),
+                    s.quality_level,
                     s.current_fps,
                     s.current_bitrate_kbps,
                     (s.render_scale * 100.0).round() as u32,
@@ -1984,6 +1987,36 @@ impl MainWindow {
                         .into_any_element(),
                 )
             })
+            .child(setting_row(
+                "动态画质调节（弱网保延时与帧率）",
+                "网络变差时自动下调码率、编码 QP 与多级分辨率缩放，优先保障操作延时与画面帧率；网络恢复后自动回升清晰度".to_string(),
+                h_flex()
+                    .gap_1()
+                    .children(
+                        [
+                            DynamicQualityMode::Balanced,
+                            DynamicQualityMode::LatencyFirst,
+                            DynamicQualityMode::Off,
+                        ]
+                        .into_iter()
+                        .map(|mode| {
+                            let active = snap.dynamic_quality_mode == mode;
+                            Button::new(("set-dq-mode", mode as u8 as usize))
+                                .small()
+                                .when(active, |b| b.primary())
+                                .when(!active, |b| b.ghost())
+                                .label(mode.label_zh())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.global::<AppServices>()
+                                        .settings
+                                        .update(|d| d.dynamic_quality_mode = mode);
+                                    this.sync_from_services(cx);
+                                    cx.notify();
+                                }))
+                        }),
+                    )
+                    .into_any_element(),
+            ))
             .child(setting_row(
                 "静止画面 4:4:4 清晰补帧 (Hybrid)",
                 "画面停止变动约 260ms 后自动补发一帧 4:4:4 无损文字/高画质静帧，彻底消除 4:2:0 红蓝文字发虚".to_string(),

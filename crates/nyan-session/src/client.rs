@@ -19,7 +19,8 @@ use nyan_crypto::{
     verify_ecdsa_p256_challenge, Aes256GcmCipher, EcdhKeyPair,
 };
 use nyan_transport::{
-    FileTransferManager, SecureConnection, SecureReader, SecureWriter, TransferProgress,
+    FileTransferManager, NetworkQualityGrade, SecureConnection, SecureReader, SecureWriter,
+    TransferProgress,
 };
 use nyan_win_input::ClipboardBridge;
 use nyan_win_media::{probe_hardware_video_caps, MfVideoDecoder, WasapiAudioPlayer};
@@ -31,11 +32,12 @@ use nyan_wire::{
     serialize_key_event, serialize_mouse_event, serialize_network_feedback,
     serialize_ping_payload, serialize_session_config, serialize_special_action,
     serialize_switch_monitor, AudioCodecType, ClientHelloMsg, CodecCapabilitiesMsg,
-    FileListResponseMsg, KeyEventMsg, MonitorInfo, MouseEventMsg, MsgType, NetworkFeedbackMsg,
-    SessionConfigMsg, SessionPermissions, SpecialKeyAction, VideoCodecType, VideoFrameMsg,
-    CODEC_CAP_FLAG_AUTO_SELECT, CODEC_CAP_FLAG_ENABLE_HYBRID_STILL, CODEC_CAP_FLAG_ENABLE_UDP_FEC,
-    CODEC_CAP_FLAG_PREFER_444, CODEC_CAP_HYBRID_STILL, CODEC_CAP_UDP_MEDIA_DATAGRAM,
-    FEEDBACK_FLAG_DECODER_SLOW, FEEDBACK_FLAG_NEED_KEYFRAME, PROTOCOL_VERSION,
+    DynamicQualityMode, FileListResponseMsg, KeyEventMsg, MonitorInfo, MouseEventMsg, MsgType,
+    NetworkFeedbackMsg, SessionConfigMsg, SessionPermissions, SpecialKeyAction, VideoCodecType,
+    VideoFrameMsg, CODEC_CAP_FLAG_AUTO_SELECT, CODEC_CAP_FLAG_ENABLE_HYBRID_STILL,
+    CODEC_CAP_FLAG_ENABLE_UDP_FEC, CODEC_CAP_FLAG_PREFER_444, CODEC_CAP_HYBRID_STILL,
+    CODEC_CAP_UDP_MEDIA_DATAGRAM, FEEDBACK_FLAG_DECODER_SLOW, FEEDBACK_FLAG_NEED_KEYFRAME,
+    PROTOCOL_VERSION,
 };
 use parking_lot::{Mutex, RwLock};
 use std::path::PathBuf;
@@ -74,6 +76,9 @@ pub struct ClientTelemetrySnapshot {
     pub hybrid_still_enabled: bool,
     pub prefer_hevc_444: bool,
     pub udp_fec_enabled: bool,
+    pub dynamic_quality_mode: DynamicQualityMode,
+    pub render_scale_pct: u8,
+    pub network_grade: NetworkQualityGrade,
     pub fps: f32,
     pub rtt_ms: u32,
     pub recv_mbps: f32,
@@ -105,6 +110,9 @@ impl Default for ClientTelemetrySnapshot {
             hybrid_still_enabled: true,
             prefer_hevc_444: false,
             udp_fec_enabled: true,
+            dynamic_quality_mode: DynamicQualityMode::Balanced,
+            render_scale_pct: 100,
+            network_grade: NetworkQualityGrade::Excellent,
             fps: 0.0,
             rtt_ms: 0,
             recv_mbps: 0.0,
@@ -150,6 +158,7 @@ enum ClientCmd {
         hybrid_still: bool,
         prefer_444: bool,
         udp_fec: bool,
+        dynamic_quality_mode: DynamicQualityMode,
     },
     SwitchMonitor(i32),
     RequestKeyframe,
@@ -261,12 +270,14 @@ impl RemoteClientSession {
         hybrid_still: bool,
         prefer_444: bool,
         udp_fec: bool,
+        dynamic_quality_mode: DynamicQualityMode,
     ) {
         let _ = self.cmd_tx.send(ClientCmd::UpdateCapabilities {
             auto_select,
             hybrid_still,
             prefer_444,
             udp_fec,
+            dynamic_quality_mode,
         });
     }
 
@@ -591,9 +602,14 @@ async fn run_client_session(
     let mut cap_hybrid_still = snap.hybrid_still_enabled;
     let mut cap_prefer_444 = snap.prefer_hevc_444;
     let mut cap_udp_fec = snap.udp_fec_datagrams_enabled;
+    let mut cap_dq_mode = snap.dynamic_quality_mode;
     let mut host_caps: Option<CodecCapabilitiesMsg> = None;
 
-    let build_caps = |auto_sel: bool, hybrid_still: bool, prefer_444: bool, udp_fec: bool| {
+    let build_caps = |auto_sel: bool,
+                      hybrid_still: bool,
+                      prefer_444: bool,
+                      udp_fec: bool,
+                      dq_mode: DynamicQualityMode| {
         let mut enc = local_hw_caps.encode_caps;
         let mut dec = local_hw_caps.decode_caps;
         if !hybrid_still {
@@ -604,7 +620,7 @@ async fn run_client_session(
             enc &= !CODEC_CAP_UDP_MEDIA_DATAGRAM;
             dec &= !CODEC_CAP_UDP_MEDIA_DATAGRAM;
         }
-        let mut flags = 0u8;
+        let mut flags = dq_mode.to_cap_flags();
         if auto_sel {
             flags |= CODEC_CAP_FLAG_AUTO_SELECT;
         }
@@ -633,6 +649,7 @@ async fn run_client_session(
         cap_hybrid_still,
         cap_prefer_444,
         cap_udp_fec,
+        cap_dq_mode,
     );
     let _ = writer.send_frame(
         MsgType::CodecCapabilities,
@@ -657,6 +674,7 @@ async fn run_client_session(
         tel.hybrid_still_enabled = cap_hybrid_still;
         tel.prefer_hevc_444 = cap_prefer_444;
         tel.udp_fec_enabled = cap_udp_fec;
+        tel.dynamic_quality_mode = cap_dq_mode;
     }
     ping_ui();
 
@@ -720,6 +738,19 @@ async fn run_client_session(
                         } else {
                             tel.active_codec = vf.codec;
                             tel.still_frame_active = false;
+                            let native_w = tel
+                                .monitors
+                                .iter()
+                                .find(|m| m.index == tel.active_monitor)
+                                .or_else(|| tel.monitors.first())
+                                .map(|m| m.width.max(0) as u32)
+                                .unwrap_or(0);
+                            if native_w >= 320 && frame.width > 0 {
+                                tel.render_scale_pct = ((frame.width * 100 + native_w / 2) / native_w)
+                                    .clamp(35, 100) as u8;
+                            } else {
+                                tel.render_scale_pct = 100;
+                            }
                         }
                         tel.frame_width = frame.width;
                         tel.frame_height = frame.height;
@@ -831,6 +862,17 @@ async fn run_client_session(
                     tel.bytes_sent = writer.bytes_sent();
                     tel.bytes_received = cur_bytes;
                     tel.fec_recovered_frames = writer.fec_recovered_rx_frames();
+                    tel.network_grade = if rtt_now >= 180 || tel.render_scale_pct <= 55 {
+                        NetworkQualityGrade::Critical
+                    } else if rtt_now >= 110 || tel.render_scale_pct <= 78 || avg_dec_ms > 28 {
+                        NetworkQualityGrade::Poor
+                    } else if rtt_now >= 60 || tel.render_scale_pct < 95 {
+                        NetworkQualityGrade::Fair
+                    } else if rtt_now <= 25 {
+                        NetworkQualityGrade::Excellent
+                    } else {
+                        NetworkQualityGrade::Good
+                    };
                 }
                 ping_ui();
             }
@@ -886,16 +928,19 @@ async fn run_client_session(
                         hybrid_still,
                         prefer_444,
                         udp_fec,
+                        dynamic_quality_mode,
                     }) => {
                         cap_auto_select = auto_select;
                         cap_hybrid_still = hybrid_still;
                         cap_prefer_444 = prefer_444;
                         cap_udp_fec = udp_fec;
+                        cap_dq_mode = dynamic_quality_mode;
                         let msg = build_caps(
                             cap_auto_select,
                             cap_hybrid_still,
                             cap_prefer_444,
                             cap_udp_fec,
+                            cap_dq_mode,
                         );
                         let _ = writer.send_frame(
                             MsgType::CodecCapabilities,
@@ -916,6 +961,7 @@ async fn run_client_session(
                             tel.hybrid_still_enabled = cap_hybrid_still;
                             tel.prefer_hevc_444 = cap_prefer_444;
                             tel.udp_fec_enabled = cap_udp_fec;
+                            tel.dynamic_quality_mode = cap_dq_mode;
                             tel.udp_fec_active = want_fec;
                         }
                         ping_ui();

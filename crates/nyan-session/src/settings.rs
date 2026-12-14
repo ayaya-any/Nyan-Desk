@@ -10,8 +10,8 @@ use nyan_crypto::{
 };
 use nyan_win_capture::CaptureBackendMode;
 use nyan_wire::{
-    AudioCodecType, QualityPreset, SessionPermissions, VideoCodecType, DEFAULT_LISTEN_PORT,
-    DEFAULT_RELAY_PORT, DEFAULT_SIGNAL_PORT, DEFAULT_STUN_SECONDARY_PORT,
+    AudioCodecType, DynamicQualityMode, QualityPreset, SessionPermissions, VideoCodecType,
+    DEFAULT_LISTEN_PORT, DEFAULT_RELAY_PORT, DEFAULT_SIGNAL_PORT, DEFAULT_STUN_SECONDARY_PORT,
 };
 use parking_lot::RwLock;
 use rand::Rng;
@@ -89,6 +89,7 @@ pub struct SettingsData {
     pub hybrid_still_enabled: bool,
     pub prefer_hevc_444: bool,
     pub udp_fec_datagrams_enabled: bool,
+    pub dynamic_quality_mode: DynamicQualityMode,
     pub default_quality: QualityPreset,
     pub target_fps: u8,
     pub audio_enabled: bool,
@@ -139,6 +140,7 @@ impl Default for SettingsData {
             hybrid_still_enabled: true,
             prefer_hevc_444: false,
             udp_fec_datagrams_enabled: true,
+            dynamic_quality_mode: DynamicQualityMode::Balanced,
             default_quality: QualityPreset::Balanced,
             target_fps: 30,
             audio_enabled: true,

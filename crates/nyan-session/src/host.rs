@@ -16,8 +16,8 @@ use nyan_crypto::{
     Aes256GcmCipher, EcdhKeyPair,
 };
 use nyan_transport::{
-    AdaptiveBitrateController, FileTransferManager, ReliableUdpChannel, SecureConnection,
-    SecureReader, SecureWriter,
+    AdaptiveBitrateController, FileTransferManager, NetworkQualityGrade, ReliableUdpChannel,
+    SecureConnection, SecureReader, SecureWriter,
 };
 use nyan_win_capture::{enumerate_monitors, CaptureBackendMode, ScreenCaptureManager};
 use nyan_win_input::{ClipboardBridge, InputInjector};
@@ -29,11 +29,11 @@ use nyan_wire::{
     negotiate_video_codec, serialize_audio_frame, serialize_auth_result,
     serialize_codec_capabilities, serialize_monitor_list, serialize_ping_payload,
     serialize_server_hello, serialize_video_frame, AudioCodecType, AudioFrameMsg, AuthResultMsg,
-    CodecCapabilitiesMsg, MonitorInfo, MsgType, ServerHelloMsg, SessionConfigMsg,
-    SessionPermissions, VideoCodecType, VideoFrameMsg, CODEC_CAP_FLAG_AUTO_SELECT,
-    CODEC_CAP_FLAG_ENABLE_HYBRID_STILL, CODEC_CAP_FLAG_ENABLE_UDP_FEC, CODEC_CAP_FLAG_PREFER_444,
-    CODEC_CAP_HEVC_444, CODEC_CAP_HYBRID_STILL, CODEC_CAP_UDP_MEDIA_DATAGRAM,
-    FEEDBACK_FLAG_NEED_KEYFRAME, PROTOCOL_VERSION,
+    CodecCapabilitiesMsg, DynamicQualityMode, MonitorInfo, MsgType, QualityPreset, ServerHelloMsg,
+    SessionConfigMsg, SessionPermissions, VideoCodecType, VideoFrameMsg,
+    CODEC_CAP_FLAG_AUTO_SELECT, CODEC_CAP_FLAG_ENABLE_HYBRID_STILL, CODEC_CAP_FLAG_ENABLE_UDP_FEC,
+    CODEC_CAP_FLAG_PREFER_444, CODEC_CAP_HEVC_444, CODEC_CAP_HYBRID_STILL,
+    CODEC_CAP_UDP_MEDIA_DATAGRAM, FEEDBACK_FLAG_NEED_KEYFRAME, PROTOCOL_VERSION,
 };
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
@@ -63,6 +63,10 @@ pub struct HostSessionInfo {
     pub current_fps: u8,
     pub current_bitrate_kbps: u32,
     pub render_scale: f32,
+    pub dynamic_quality_mode: DynamicQualityMode,
+    pub effective_quality: QualityPreset,
+    pub quality_level: u8,
+    pub network_grade: NetworkQualityGrade,
 }
 
 pub struct ApprovalRequest {
@@ -552,6 +556,7 @@ async fn run_host_client_session(
     if snap.udp_fec_datagrams_enabled {
         host_cap_flags |= CODEC_CAP_FLAG_ENABLE_UDP_FEC;
     }
+    host_cap_flags |= snap.dynamic_quality_mode.to_cap_flags();
     let host_caps_msg = CodecCapabilitiesMsg {
         encode_caps: host_encode_caps,
         decode_caps: host_decode_caps,
@@ -587,6 +592,10 @@ async fn run_host_client_session(
         current_fps: snap.target_fps,
         current_bitrate_kbps: 0,
         render_scale: 1.0,
+        dynamic_quality_mode: snap.dynamic_quality_mode,
+        effective_quality: snap.default_quality,
+        quality_level: 75,
+        network_grade: NetworkQualityGrade::Excellent,
     }));
 
     sessions.write().insert(
@@ -646,6 +655,7 @@ async fn run_host_client_session(
     let cap_udp_fec = Arc::clone(&udp_fec_active);
     let cap_mode: CaptureBackendMode = snap.capture_backend.into();
     let host_hybrid_still_allowed = snap.hybrid_still_enabled;
+    let host_default_dq_mode = snap.dynamic_quality_mode;
 
     let capture_thread = std::thread::Builder::new()
         .name(format!("nyan-host-cap-{session_id}"))
@@ -714,16 +724,24 @@ async fn run_host_client_session(
                                 && (pc.flags & CODEC_CAP_FLAG_ENABLE_HYBRID_STILL) != 0
                         });
 
+                    let active_dq_mode = peer_caps_opt
+                        .map(|pc| DynamicQualityMode::from_cap_flags(pc.flags))
+                        .unwrap_or(host_default_dq_mode);
+
                     let mon = capturer.active_monitor();
                     let init_w = mon.width.max(320) as u32;
                     let init_h = mon.height.max(240) as u32;
-                    cap_abr.lock().set_config(
-                        cfg_snap.quality,
-                        cfg_snap.target_fps,
-                        mon.width.max(640) as u32,
-                        mon.height.max(360) as u32,
-                        cfg_snap.audio_enabled,
-                    );
+                    {
+                        let mut abr_guard = cap_abr.lock();
+                        abr_guard.set_config(
+                            cfg_snap.quality,
+                            cfg_snap.target_fps,
+                            mon.width.max(640) as u32,
+                            mon.height.max(360) as u32,
+                            cfg_snap.audio_enabled,
+                        );
+                        abr_guard.set_dynamic_quality_mode(active_dq_mode);
+                    }
 
                     if cur_codec != VideoCodecType::TileDelta {
                         // Try requested/negotiated codec, cascading gracefully if HW init fails
@@ -776,6 +794,7 @@ async fn run_host_client_session(
                         mf_enc = None;
                     }
 
+                    cap_abr.lock().set_video_codec(cur_codec);
                     tile_enc.configure(
                         init_w,
                         init_h,
@@ -820,6 +839,10 @@ async fn run_host_client_session(
                     info.current_fps = decision.effective_fps;
                     info.current_bitrate_kbps = decision.target_video_bitrate_bps / 1000;
                     info.render_scale = decision.render_scale;
+                    info.dynamic_quality_mode = decision.dynamic_quality_mode;
+                    info.effective_quality = decision.effective_quality;
+                    info.quality_level = decision.quality_level;
+                    info.network_grade = decision.network_grade;
                 }
 
                 let frame_interval_ms = (1000u64 / (decision.effective_fps.max(10) as u64)).max(15);
@@ -846,6 +869,7 @@ async fn run_host_client_session(
                             let pkt_opt = if let Some(enc) = mf_enc.as_mut() {
                                 enc.set_target_bitrate_bps(decision.target_video_bitrate_bps);
                                 enc.set_render_scale(decision.render_scale);
+                                enc.set_dynamic_quality(decision.quality_level);
                                 enc.encode_gpu_texture(
                                     &gpu_f.texture,
                                     gpu_f.width,
@@ -891,6 +915,7 @@ async fn run_host_client_session(
                                     if let Some(enc) = mf_enc.as_mut() {
                                         enc.set_target_bitrate_bps(decision.target_video_bitrate_bps);
                                         enc.set_render_scale(decision.render_scale);
+                                        enc.set_dynamic_quality(decision.quality_level);
                                         if let Some(pkt) = enc.encode(&cpu_f, true) {
                                             frame_id += 1;
                                             let msg = VideoFrameMsg {
@@ -913,6 +938,7 @@ async fn run_host_client_session(
                                     }
                                 }
                             } else if hybrid_still_active
+                                && decision.allow_still_frame
                                 && !still_frame_sent
                                 && !use_444
                                 && last_change_at.elapsed() >= Duration::from_millis(260)
@@ -920,8 +946,7 @@ async fn run_host_client_session(
                             {
                                 // Stage 2: Lazy 1-frame readback + 4:4:4 crisp lossless/Q92 StillFrame!
                                 if let Some(cpu_f) = capturer.readback_last_gpu_frame(now_ms) {
-                                    let max_still_bytes = ((decision.target_video_bitrate_bps / 8) / 3)
-                                        .clamp(48_000, 384_000) as usize;
+                                    let max_still_bytes = decision.still_frame_max_bytes.max(36_000);
                                     if let Some(pkt) =
                                         tile_enc.encode_crisp_still_frame(&cpu_f, max_still_bytes)
                                     {
@@ -980,6 +1005,7 @@ async fn run_host_client_session(
                                 })
                             } else if cur_codec != VideoCodecType::TileDelta
                                 && hybrid_still_active
+                                && decision.allow_still_frame
                                 && !still_frame_sent
                                 && !use_444
                                 && last_change_at.elapsed() >= Duration::from_millis(260)
@@ -1002,8 +1028,7 @@ async fn run_host_client_session(
                             .set_source_dimensions(frame.width, frame.height);
 
                         if emit_still_frame {
-                            let max_still_bytes = ((decision.target_video_bitrate_bps / 8) / 3)
-                                .clamp(48_000, 384_000) as usize;
+                            let max_still_bytes = decision.still_frame_max_bytes.max(36_000);
                             if let Some(pkt) =
                                 tile_enc.encode_crisp_still_frame(&frame, max_still_bytes)
                             {
@@ -1032,6 +1057,7 @@ async fn run_host_client_session(
                                 if let Some(enc) = mf_enc.as_mut() {
                                     enc.set_target_bitrate_bps(decision.target_video_bitrate_bps);
                                     enc.set_render_scale(decision.render_scale);
+                                    enc.set_dynamic_quality(decision.quality_level);
                                     enc.encode(&frame, force_key_now)
                                 } else {
                                     None
@@ -1039,6 +1065,7 @@ async fn run_host_client_session(
                             } else {
                                 tile_enc.set_target_bitrate_bps(decision.target_video_bitrate_bps);
                                 tile_enc.set_render_scale(decision.render_scale);
+                                tile_enc.set_dynamic_quality(decision.quality_level);
                                 if is_progressive_refresh {
                                     tile_enc.encode_progressive_refresh(&frame)
                                 } else {
