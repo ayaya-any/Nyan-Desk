@@ -30,9 +30,9 @@ use gpui_kit::{
     Styled as _, Subscription, Task, Window,
 };
 use nyan_session::{
-    format_device_id_display, local_ipv4_addresses, ApprovalRequest, CapturePreference,
-    ConnectionTarget, DiscoveredPeer, HostServerStatus, HostSessionInfo, RendezvousStatus,
-    SettingsData, ThemePreference,
+    format_device_id_display, local_ipv4_addresses, probe_hardware_video_caps, ApprovalRequest,
+    CapturePreference, ConnectionTarget, DiscoveredPeer, HostServerStatus, HostSessionInfo,
+    RendezvousStatus, SettingsData, ThemePreference,
 };
 use nyan_wire::{
     AudioCodecType, QualityPreset, SessionConfigMsg, SessionPermissions, VideoCodecType,
@@ -1130,40 +1130,48 @@ impl MainWindow {
                             // Codec & Quality quick selector row
                             .child(
                                 h_flex()
-                                    .gap_2()
+                                    .flex_wrap()
+                                    .gap_1()
                                     .child(
-                                        Button::new("quick-codec-h264")
+                                        Button::new("quick-codec-auto")
                                             .small()
-                                            .when(
-                                                self.quick_codec == VideoCodecType::H264,
-                                                |b| b.secondary(),
-                                            )
-                                            .when(
-                                                self.quick_codec != VideoCodecType::H264,
-                                                |b| b.ghost(),
-                                            )
-                                            .label("H.264 流畅流")
+                                            .when(snap.auto_select_codec, |b| b.secondary())
+                                            .when(!snap.auto_select_codec, |b| b.ghost())
+                                            .label("自动最优")
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.quick_codec = VideoCodecType::H264;
+                                                cx.global::<AppServices>()
+                                                    .settings
+                                                    .update(|d| d.auto_select_codec = true);
+                                                this.sync_from_services(cx);
                                                 cx.notify();
                                             })),
                                     )
-                                    .child(
-                                        Button::new("quick-codec-tile")
-                                            .small()
-                                            .when(
-                                                self.quick_codec == VideoCodecType::TileDelta,
-                                                |b| b.secondary(),
-                                            )
-                                            .when(
-                                                self.quick_codec != VideoCodecType::TileDelta,
-                                                |b| b.ghost(),
-                                            )
-                                            .label("Tile-Delta 清晰")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.quick_codec = VideoCodecType::TileDelta;
-                                                cx.notify();
-                                            })),
+                                    .children(
+                                        [
+                                            (VideoCodecType::Av1, "AV1"),
+                                            (VideoCodecType::Hevc, "H.265"),
+                                            (VideoCodecType::H264, "H.264"),
+                                            (VideoCodecType::TileDelta, "Tile"),
+                                        ]
+                                        .into_iter()
+                                        .map(|(codec, label)| {
+                                            let active = !snap.auto_select_codec
+                                                && self.quick_codec == codec;
+                                            Button::new(("quick-codec", codec as u8 as usize))
+                                                .small()
+                                                .when(active, |b| b.secondary())
+                                                .when(!active, |b| b.ghost())
+                                                .label(label)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.quick_codec = codec;
+                                                    cx.global::<AppServices>().settings.update(|d| {
+                                                        d.auto_select_codec = false;
+                                                        d.preferred_codec = codec;
+                                                    });
+                                                    this.sync_from_services(cx);
+                                                    cx.notify();
+                                                }))
+                                        }),
                                     )
                                     .child(div().flex_1())
                                     .children(
@@ -1581,10 +1589,20 @@ impl MainWindow {
                 let dur = (now_secs - s.connected_at_secs).max(0);
                 let sid = s.session_id;
                 let perms = s.permissions;
+                let fec_suffix = if s.udp_fec_active {
+                    if s.fec_recovered_frames > 0 {
+                        format!(" · UDP-FEC({}修)", s.fec_recovered_frames)
+                    } else {
+                        " · UDP-FEC".to_string()
+                    }
+                } else {
+                    String::new()
+                };
                 let meta_tag = format!(
-                    "{} · {} ({}) · {} FPS · {} kbps · {}% · ↑{} ↓{} · {}s",
+                    "{}{} · {} ({}) · {} FPS · {} kbps · {}% · ↑{} ↓{} · {}s",
                     s.transport_label,
-                    s.active_codec.label(),
+                    fec_suffix,
+                    s.encoder_label,
                     s.active_backend,
                     s.current_fps,
                     s.current_bitrate_kbps,
@@ -1896,9 +1914,128 @@ impl MainWindow {
             ))
             // Video & Audio
             .child(div().pt_2().text_sm().font_semibold().child("画面采集、低带宽编解码与外设"))
+            .child({
+                let hw = probe_hardware_video_caps();
+                let mut enc_list = vec!["H.264"];
+                if hw.hevc_hw_encode {
+                    enc_list.insert(0, "H.265");
+                }
+                if hw.av1_hw_encode {
+                    enc_list.insert(0, "AV1");
+                }
+                let mut dec_list = vec!["H.264"];
+                if hw.hevc_decode {
+                    dec_list.insert(0, "H.265");
+                }
+                if hw.av1_decode {
+                    dec_list.insert(0, "AV1");
+                }
+                let cap_summary = format!(
+                    "自动模式按 AV1 > H.265 > H.264 协商最优硬件管线（本机编码：{} · 解码：{}）",
+                    enc_list.join("/"),
+                    dec_list.join("/")
+                );
+                setting_row(
+                    "默认视频编码策略",
+                    cap_summary,
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            Button::new("set-codec-auto")
+                                .small()
+                                .when(snap.auto_select_codec, |b| b.primary())
+                                .when(!snap.auto_select_codec, |b| b.ghost())
+                                .label("自动最优")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.global::<AppServices>()
+                                        .settings
+                                        .update(|d| d.auto_select_codec = true);
+                                    this.sync_from_services(cx);
+                                    cx.notify();
+                                })),
+                        )
+                        .children(
+                            [
+                                (VideoCodecType::Av1, "AV1"),
+                                (VideoCodecType::Hevc, "H.265"),
+                                (VideoCodecType::H264, "H.264"),
+                                (VideoCodecType::TileDelta, "Tile-Delta"),
+                            ]
+                            .into_iter()
+                            .map(|(codec, label)| {
+                                let active =
+                                    !snap.auto_select_codec && snap.preferred_codec == codec;
+                                Button::new(("set-codec", codec as u8 as usize))
+                                    .small()
+                                    .when(active, |b| b.primary())
+                                    .when(!active, |b| b.ghost())
+                                    .label(label)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.quick_codec = codec;
+                                        cx.global::<AppServices>().settings.update(|d| {
+                                            d.auto_select_codec = false;
+                                            d.preferred_codec = codec;
+                                        });
+                                        this.sync_from_services(cx);
+                                        cx.notify();
+                                    }))
+                            }),
+                        )
+                        .into_any_element(),
+                )
+            })
+            .child(setting_row(
+                "静止画面 4:4:4 清晰补帧 (Hybrid)",
+                "画面停止变动约 260ms 后自动补发一帧 4:4:4 无损文字/高画质静帧，彻底消除 4:2:0 红蓝文字发虚".to_string(),
+                Switch::new("set-hybrid-still-sw")
+                    .checked(snap.hybrid_still_enabled)
+                    .accessibility_label("静止画面 4:4:4 清晰补帧")
+                    .on_change(cx.listener(|this, on, _, cx| {
+                        cx.global::<AppServices>()
+                            .settings
+                            .update(|d| d.hybrid_still_enabled = *on);
+                        this.sync_from_services(cx);
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            ))
+            .child(setting_row(
+                "优先 H.265 4:4:4 色度 (Win↔Win)",
+                if probe_hardware_video_caps().hevc_444_encode {
+                    "本机 GPU 支持 H.265 4:4:4 硬件编码，开启后在双方支持时动态流也保持全色度清晰".to_string()
+                } else {
+                    "本机 GPU 仅支持 4:2:0 编码（作为主控端时可向支持 4:4:4 的远端请求全色度流）".to_string()
+                },
+                Switch::new("set-hevc444-sw")
+                    .checked(snap.prefer_hevc_444)
+                    .accessibility_label("优先 H.265 4:4:4 色度")
+                    .on_change(cx.listener(|this, on, _, cx| {
+                        cx.global::<AppServices>()
+                            .settings
+                            .update(|d| d.prefer_hevc_444 = *on);
+                        this.sync_from_services(cx);
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            ))
+            .child(setting_row(
+                "P2P UDP 零队头阻塞 + RS-FEC 抗丢包",
+                "在 P2P UDP 直连下将视频/音频通过无序数据报 + GF(256) 柯西里德-所罗门前向纠错发送，丢包无需重传等待".to_string(),
+                Switch::new("set-udp-fec-sw")
+                    .checked(snap.udp_fec_datagrams_enabled)
+                    .accessibility_label("P2P UDP 零队头阻塞与 RS-FEC")
+                    .on_change(cx.listener(|this, on, _, cx| {
+                        cx.global::<AppServices>()
+                            .settings
+                            .update(|d| d.udp_fec_datagrams_enabled = *on);
+                        this.sync_from_services(cx);
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            ))
             .child(setting_row(
                 "屏幕捕获引擎",
-                "DXGI Desktop Duplication 性能最佳并传递脏矩形，不可用时自动回退至 GDI".to_string(),
+                "DXGI Desktop Duplication 支持 D3D11 GPU 零拷贝直通硬编与脏矩形传递，不可用时自动回退至 GDI".to_string(),
                 h_flex()
                     .gap_1()
                     .child(
@@ -2180,10 +2317,11 @@ impl MainWindow {
                             .flex_wrap()
                             .gap_2()
                             .child(Tag::info().small().child("NyanWire v2"))
+                            .child(Tag::info().small().child("AV1 / H.265 / H.264 GPU零拷贝"))
+                            .child(Tag::info().small().child("Hybrid 4:4:4 静帧无损"))
                             .child(Tag::info().small().child("ABR + DRS 动态缩放"))
-                            .child(Tag::info().small().child("Hardware MF H.264"))
                             .child(Tag::info().small().child("Opus 16-48kbps FEC"))
-                            .child(Tag::info().small().child("Delay-Aware Paced RUDP"))
+                            .child(Tag::info().small().child("Zero-HoL UDP + Cauchy RS-FEC"))
                             .child(Tag::info().small().child("ECDSA-P256 TOFU"))
                             .child(Tag::info().small().child("AES-256-GCM")),
                     ),

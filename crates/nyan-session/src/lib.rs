@@ -9,6 +9,7 @@ pub mod settings;
 pub use client::*;
 pub use host::*;
 pub use lan::*;
+pub use nyan_win_media::{probe_hardware_video_caps, HardwareVideoCaps};
 pub use rendezvous::*;
 pub use settings::*;
 
@@ -83,6 +84,11 @@ mod tests {
         }
 
         assert!(connected, "client should authenticate and connect to loopback host");
+        assert_ne!(
+            client.telemetry().peer_encode_caps,
+            0,
+            "host should advertise hardware codec capabilities after AuthResult"
+        );
         assert!(!host.active_sessions().is_empty());
 
         client.disconnect();

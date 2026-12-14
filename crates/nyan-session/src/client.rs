@@ -22,16 +22,19 @@ use nyan_transport::{
     FileTransferManager, SecureConnection, SecureReader, SecureWriter, TransferProgress,
 };
 use nyan_win_input::ClipboardBridge;
-use nyan_win_media::{MfH264Decoder, WasapiAudioPlayer};
+use nyan_win_media::{probe_hardware_video_caps, MfVideoDecoder, WasapiAudioPlayer};
 use nyan_wire::{
-    deserialize_audio_frame, deserialize_auth_result, deserialize_file_list_response,
-    deserialize_file_mkdir_response, deserialize_monitor_list, deserialize_ping_payload,
-    deserialize_video_frame, serialize_client_hello, serialize_file_list_request,
-    serialize_file_mkdir_request, serialize_key_event, serialize_mouse_event,
-    serialize_network_feedback, serialize_ping_payload, serialize_session_config,
-    serialize_special_action, serialize_switch_monitor, AudioCodecType, ClientHelloMsg,
+    deserialize_audio_frame, deserialize_auth_result, deserialize_codec_capabilities,
+    deserialize_file_list_response, deserialize_file_mkdir_response, deserialize_monitor_list,
+    deserialize_ping_payload, deserialize_video_frame, serialize_client_hello,
+    serialize_codec_capabilities, serialize_file_list_request, serialize_file_mkdir_request,
+    serialize_key_event, serialize_mouse_event, serialize_network_feedback,
+    serialize_ping_payload, serialize_session_config, serialize_special_action,
+    serialize_switch_monitor, AudioCodecType, ClientHelloMsg, CodecCapabilitiesMsg,
     FileListResponseMsg, KeyEventMsg, MonitorInfo, MouseEventMsg, MsgType, NetworkFeedbackMsg,
     SessionConfigMsg, SessionPermissions, SpecialKeyAction, VideoCodecType, VideoFrameMsg,
+    CODEC_CAP_FLAG_AUTO_SELECT, CODEC_CAP_FLAG_ENABLE_HYBRID_STILL, CODEC_CAP_FLAG_ENABLE_UDP_FEC,
+    CODEC_CAP_FLAG_PREFER_444, CODEC_CAP_HYBRID_STILL, CODEC_CAP_UDP_MEDIA_DATAGRAM,
     FEEDBACK_FLAG_DECODER_SLOW, FEEDBACK_FLAG_NEED_KEYFRAME, PROTOCOL_VERSION,
 };
 use parking_lot::{Mutex, RwLock};
@@ -63,6 +66,14 @@ pub struct ClientTelemetrySnapshot {
     pub peer_device_id: String,
     pub transport_label: String,
     pub active_codec: VideoCodecType,
+    pub still_frame_active: bool,
+    pub udp_fec_active: bool,
+    pub fec_recovered_frames: u64,
+    pub peer_encode_caps: u16,
+    pub auto_select_codec: bool,
+    pub hybrid_still_enabled: bool,
+    pub prefer_hevc_444: bool,
+    pub udp_fec_enabled: bool,
     pub fps: f32,
     pub rtt_ms: u32,
     pub recv_mbps: f32,
@@ -86,6 +97,14 @@ impl Default for ClientTelemetrySnapshot {
             peer_device_id: String::new(),
             transport_label: String::new(),
             active_codec: VideoCodecType::H264,
+            still_frame_active: false,
+            udp_fec_active: false,
+            fec_recovered_frames: 0,
+            peer_encode_caps: 0,
+            auto_select_codec: true,
+            hybrid_still_enabled: true,
+            prefer_hevc_444: false,
+            udp_fec_enabled: true,
             fps: 0.0,
             rtt_ms: 0,
             recv_mbps: 0.0,
@@ -126,6 +145,12 @@ enum ClientCmd {
     Key(KeyEventMsg),
     Special(SpecialKeyAction),
     UpdateConfig(SessionConfigMsg),
+    UpdateCapabilities {
+        auto_select: bool,
+        hybrid_still: bool,
+        prefer_444: bool,
+        udp_fec: bool,
+    },
     SwitchMonitor(i32),
     RequestKeyframe,
     SetMuted(bool),
@@ -228,6 +253,21 @@ impl RemoteClientSession {
 
     pub fn update_config(&self, cfg: SessionConfigMsg) {
         let _ = self.cmd_tx.send(ClientCmd::UpdateConfig(cfg));
+    }
+
+    pub fn update_capabilities(
+        &self,
+        auto_select: bool,
+        hybrid_still: bool,
+        prefer_444: bool,
+        udp_fec: bool,
+    ) {
+        let _ = self.cmd_tx.send(ClientCmd::UpdateCapabilities {
+            auto_select,
+            hybrid_still,
+            prefer_444,
+            udp_fec,
+        });
     }
 
     pub fn switch_monitor(&self, monitor_index: i32) {
@@ -545,6 +585,60 @@ async fn run_client_session(
         settings.upsert_connection(&record_host, record_port, &sh.host_name, &sh.device_id);
     }
 
+    // Stage 1 & 4: Advertise client hardware decode/transport capabilities alongside SessionConfig
+    let local_hw_caps = probe_hardware_video_caps();
+    let mut cap_auto_select = snap.auto_select_codec;
+    let mut cap_hybrid_still = snap.hybrid_still_enabled;
+    let mut cap_prefer_444 = snap.prefer_hevc_444;
+    let mut cap_udp_fec = snap.udp_fec_datagrams_enabled;
+    let mut host_caps: Option<CodecCapabilitiesMsg> = None;
+
+    let build_caps = |auto_sel: bool, hybrid_still: bool, prefer_444: bool, udp_fec: bool| {
+        let mut enc = local_hw_caps.encode_caps;
+        let mut dec = local_hw_caps.decode_caps;
+        if !hybrid_still {
+            enc &= !CODEC_CAP_HYBRID_STILL;
+            dec &= !CODEC_CAP_HYBRID_STILL;
+        }
+        if !udp_fec {
+            enc &= !CODEC_CAP_UDP_MEDIA_DATAGRAM;
+            dec &= !CODEC_CAP_UDP_MEDIA_DATAGRAM;
+        }
+        let mut flags = 0u8;
+        if auto_sel {
+            flags |= CODEC_CAP_FLAG_AUTO_SELECT;
+        }
+        if prefer_444 {
+            flags |= CODEC_CAP_FLAG_PREFER_444;
+        }
+        if hybrid_still {
+            flags |= CODEC_CAP_FLAG_ENABLE_HYBRID_STILL;
+        }
+        if udp_fec {
+            flags |= CODEC_CAP_FLAG_ENABLE_UDP_FEC;
+        }
+        CodecCapabilitiesMsg {
+            encode_caps: enc,
+            decode_caps: dec,
+            max_width: 3840,
+            max_height: 2160,
+            max_fps: 60,
+            flags,
+            reserved: 0,
+        }
+    };
+
+    let init_caps_msg = build_caps(
+        cap_auto_select,
+        cap_hybrid_still,
+        cap_prefer_444,
+        cap_udp_fec,
+    );
+    let _ = writer.send_frame(
+        MsgType::CodecCapabilities,
+        serialize_codec_capabilities(&init_caps_msg),
+    );
+
     // Send initial SessionConfig
     let _ = writer.send_frame(
         MsgType::SessionConfig,
@@ -559,11 +653,15 @@ async fn run_client_session(
         tel.monitors = auth_res.monitors.clone();
         tel.active_monitor = auth_res.active_monitor;
         tel.permissions = auth_res.permissions;
+        tel.auto_select_codec = cap_auto_select;
+        tel.hybrid_still_enabled = cap_hybrid_still;
+        tel.prefer_hevc_444 = cap_prefer_444;
+        tel.udp_fec_enabled = cap_udp_fec;
     }
     ping_ui();
 
     // ---- Spawn Dedicated Video Decode Worker Thread ----
-    let (vid_tx, mut vid_rx) = mpsc::channel::<VideoFrameMsg>(8);
+    let (vid_tx, mut vid_rx) = mpsc::channel::<(VideoFrameMsg, bool)>(8);
     let dec_latest = Arc::clone(&latest_frame);
     let dec_seq = Arc::clone(&frame_seq);
     let dec_tel = Arc::clone(&telemetry);
@@ -581,17 +679,18 @@ async fn run_client_session(
     let decode_thread = std::thread::Builder::new()
         .name("nyan-client-decode".to_string())
         .spawn(move || {
-            let mut h264_dec = MfH264Decoder::new();
+            let mut video_dec = MfVideoDecoder::new(VideoCodecType::H264);
             let mut tile_dec = TileDeltaDecoder::new();
 
             while !t_dec_stop.load(Ordering::Relaxed) {
-                let Some(vf) = vid_rx.blocking_recv() else {
+                let Some((vf, is_still_frame)) = vid_rx.blocking_recv() else {
                     break;
                 };
                 let t0 = Instant::now();
-                let decoded = match vf.codec {
-                    VideoCodecType::H264 => h264_dec.decode(&vf),
-                    VideoCodecType::TileDelta => tile_dec.decode(&vf),
+                let decoded = if is_still_frame || vf.codec == VideoCodecType::TileDelta {
+                    tile_dec.decode(&vf)
+                } else {
+                    video_dec.decode(&vf)
                 };
                 let dt_ms = t0.elapsed().as_millis().min(500) as u32;
                 let prev = t_dec_avg.load(Ordering::Relaxed);
@@ -616,7 +715,12 @@ async fn run_client_session(
                     t_dec_frames.fetch_add(1, Ordering::Relaxed);
                     {
                         let mut tel = dec_tel.write();
-                        tel.active_codec = vf.codec;
+                        if is_still_frame {
+                            tel.still_frame_active = true;
+                        } else {
+                            tel.active_codec = vf.codec;
+                            tel.still_frame_active = false;
+                        }
                         tel.frame_width = frame.width;
                         tel.frame_height = frame.height;
                         tel.decode_time_ms = smoothed as u16;
@@ -624,7 +728,10 @@ async fn run_client_session(
                     if let Some(cb) = &dec_notify {
                         cb();
                     }
-                } else if vf.codec == VideoCodecType::H264 && vf.is_key_frame {
+                } else if !is_still_frame
+                    && vf.codec != VideoCodecType::TileDelta
+                    && vf.is_key_frame
+                {
                     t_dec_key.store(true, Ordering::Relaxed);
                 }
             }
@@ -723,6 +830,7 @@ async fn run_client_session(
                     tel.recv_mbps = (recv_bps as f32) / 1_000_000.0;
                     tel.bytes_sent = writer.bytes_sent();
                     tel.bytes_received = cur_bytes;
+                    tel.fec_recovered_frames = writer.fec_recovered_rx_frames();
                 }
                 ping_ui();
             }
@@ -771,6 +879,45 @@ async fn run_client_session(
                         current_config = cfg;
                         telemetry.write().config = cfg;
                         let _ = writer.send_frame(MsgType::SessionConfig, serialize_session_config(&cfg));
+                        ping_ui();
+                    }
+                    Some(ClientCmd::UpdateCapabilities {
+                        auto_select,
+                        hybrid_still,
+                        prefer_444,
+                        udp_fec,
+                    }) => {
+                        cap_auto_select = auto_select;
+                        cap_hybrid_still = hybrid_still;
+                        cap_prefer_444 = prefer_444;
+                        cap_udp_fec = udp_fec;
+                        let msg = build_caps(
+                            cap_auto_select,
+                            cap_hybrid_still,
+                            cap_prefer_444,
+                            cap_udp_fec,
+                        );
+                        let _ = writer.send_frame(
+                            MsgType::CodecCapabilities,
+                            serialize_codec_capabilities(&msg),
+                        );
+                        let want_fec = writer.is_udp()
+                            && cap_udp_fec
+                            && host_caps.is_some_and(|hc| {
+                                (hc.encode_caps & CODEC_CAP_UDP_MEDIA_DATAGRAM) != 0
+                                    && (hc.flags & CODEC_CAP_FLAG_ENABLE_UDP_FEC) != 0
+                            });
+                        if writer.is_udp() {
+                            writer.enable_udp_media_datagrams(want_fec);
+                        }
+                        {
+                            let mut tel = telemetry.write();
+                            tel.auto_select_codec = cap_auto_select;
+                            tel.hybrid_still_enabled = cap_hybrid_still;
+                            tel.prefer_hevc_444 = cap_prefer_444;
+                            tel.udp_fec_enabled = cap_udp_fec;
+                            tel.udp_fec_active = want_fec;
+                        }
                         ping_ui();
                     }
                     Some(ClientCmd::SwitchMonitor(idx)) => {
@@ -853,16 +1000,43 @@ async fn run_client_session(
                             ping_ui();
                         }
                     }
+                    MsgType::CodecCapabilities => {
+                        if let Ok(hc) = deserialize_codec_capabilities(&frame.payload) {
+                            host_caps = Some(hc);
+                            let want_fec = writer.is_udp()
+                                && cap_udp_fec
+                                && (hc.encode_caps & CODEC_CAP_UDP_MEDIA_DATAGRAM) != 0
+                                && (hc.flags & CODEC_CAP_FLAG_ENABLE_UDP_FEC) != 0;
+                            if writer.is_udp() {
+                                writer.enable_udp_media_datagrams(want_fec);
+                            }
+                            {
+                                let mut tel = telemetry.write();
+                                tel.peer_encode_caps = hc.encode_caps;
+                                tel.udp_fec_active = want_fec;
+                            }
+                            ping_ui();
+                        }
+                    }
                     MsgType::VideoFrame => {
                         if let Ok(vf) = deserialize_video_frame(&frame.payload) {
                             last_received_frame_id = vf.frame_id;
                             last_frame_timestamp_ms = vf.timestamp_ms;
-                            if let Err(mpsc::error::TrySendError::Full(vf_full)) = vid_tx.try_send(vf) {
-                                // Only block for keyframes so H.264 DPB never stalls on slow decoders
+                            if let Err(mpsc::error::TrySendError::Full((vf_full, _))) =
+                                vid_tx.try_send((vf, false))
+                            {
+                                // Only block for keyframes so video DPB never stalls on slow decoders
                                 if vf_full.is_key_frame {
-                                    let _ = vid_tx.send(vf_full).await;
+                                    let _ = vid_tx.send((vf_full, false)).await;
                                 }
                             }
+                        }
+                    }
+                    MsgType::StillFrame => {
+                        if let Ok(vf) = deserialize_video_frame(&frame.payload) {
+                            last_received_frame_id = vf.frame_id;
+                            last_frame_timestamp_ms = vf.timestamp_ms;
+                            let _ = vid_tx.send((vf, true)).await;
                         }
                     }
                     MsgType::AudioFrame => {

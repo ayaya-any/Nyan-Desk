@@ -21,15 +21,19 @@ use nyan_transport::{
 };
 use nyan_win_capture::{enumerate_monitors, CaptureBackendMode, ScreenCaptureManager};
 use nyan_win_input::{ClipboardBridge, InputInjector};
-use nyan_win_media::{MfH264Encoder, WasapiLoopbackCapturer};
+use nyan_win_media::{probe_hardware_video_caps, MfVideoEncoder, WasapiLoopbackCapturer};
 use nyan_wire::{
-    deserialize_client_hello, deserialize_key_event, deserialize_mouse_event,
-    deserialize_network_feedback, deserialize_ping_payload, deserialize_session_config,
-    deserialize_special_action, deserialize_switch_monitor, serialize_audio_frame,
-    serialize_auth_result, serialize_monitor_list, serialize_ping_payload,
+    deserialize_client_hello, deserialize_codec_capabilities, deserialize_key_event,
+    deserialize_mouse_event, deserialize_network_feedback, deserialize_ping_payload,
+    deserialize_session_config, deserialize_special_action, deserialize_switch_monitor,
+    negotiate_video_codec, serialize_audio_frame, serialize_auth_result,
+    serialize_codec_capabilities, serialize_monitor_list, serialize_ping_payload,
     serialize_server_hello, serialize_video_frame, AudioCodecType, AudioFrameMsg, AuthResultMsg,
-    MonitorInfo, MsgType, ServerHelloMsg, SessionConfigMsg, SessionPermissions, VideoCodecType,
-    VideoFrameMsg, FEEDBACK_FLAG_NEED_KEYFRAME, PROTOCOL_VERSION,
+    CodecCapabilitiesMsg, MonitorInfo, MsgType, ServerHelloMsg, SessionConfigMsg,
+    SessionPermissions, VideoCodecType, VideoFrameMsg, CODEC_CAP_FLAG_AUTO_SELECT,
+    CODEC_CAP_FLAG_ENABLE_HYBRID_STILL, CODEC_CAP_FLAG_ENABLE_UDP_FEC, CODEC_CAP_FLAG_PREFER_444,
+    CODEC_CAP_HEVC_444, CODEC_CAP_HYBRID_STILL, CODEC_CAP_UDP_MEDIA_DATAGRAM,
+    FEEDBACK_FLAG_NEED_KEYFRAME, PROTOCOL_VERSION,
 };
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
@@ -48,6 +52,10 @@ pub struct HostSessionInfo {
     pub transport_label: String,
     pub active_codec: VideoCodecType,
     pub active_backend: String,
+    pub encoder_label: String,
+    pub zero_copy_gpu: bool,
+    pub udp_fec_active: bool,
+    pub fec_recovered_frames: u64,
     pub bytes_sent: u64,
     pub bytes_received: u64,
     pub connected_at_secs: i64,
@@ -519,6 +527,45 @@ async fn run_host_client_session(
         return;
     }
 
+    // Stage 1 & 4: Advertise host hardware codec & transport capabilities right after AuthResult
+    let local_hw_caps = probe_hardware_video_caps();
+    let mut host_encode_caps = local_hw_caps.encode_caps;
+    let mut host_decode_caps = local_hw_caps.decode_caps;
+    if !snap.hybrid_still_enabled {
+        host_encode_caps &= !CODEC_CAP_HYBRID_STILL;
+        host_decode_caps &= !CODEC_CAP_HYBRID_STILL;
+    }
+    if !snap.udp_fec_datagrams_enabled {
+        host_encode_caps &= !CODEC_CAP_UDP_MEDIA_DATAGRAM;
+        host_decode_caps &= !CODEC_CAP_UDP_MEDIA_DATAGRAM;
+    }
+    let mut host_cap_flags = 0u8;
+    if snap.auto_select_codec {
+        host_cap_flags |= CODEC_CAP_FLAG_AUTO_SELECT;
+    }
+    if snap.prefer_hevc_444 {
+        host_cap_flags |= CODEC_CAP_FLAG_PREFER_444;
+    }
+    if snap.hybrid_still_enabled {
+        host_cap_flags |= CODEC_CAP_FLAG_ENABLE_HYBRID_STILL;
+    }
+    if snap.udp_fec_datagrams_enabled {
+        host_cap_flags |= CODEC_CAP_FLAG_ENABLE_UDP_FEC;
+    }
+    let host_caps_msg = CodecCapabilitiesMsg {
+        encode_caps: host_encode_caps,
+        decode_caps: host_decode_caps,
+        max_width: 3840,
+        max_height: 2160,
+        max_fps: 60,
+        flags: host_cap_flags,
+        reserved: 0,
+    };
+    let _ = writer.send_frame(
+        MsgType::CodecCapabilities,
+        serialize_codec_capabilities(&host_caps_msg),
+    );
+
     // Register active session
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let perms_arc = Arc::new(RwLock::new(permissions));
@@ -529,6 +576,10 @@ async fn run_host_client_session(
         transport_label: transport_label.clone(),
         active_codec: snap.preferred_codec,
         active_backend: "初始化中".to_string(),
+        encoder_label: "初始化中".to_string(),
+        zero_copy_gpu: false,
+        udp_fec_active: false,
+        fec_recovered_frames: 0,
         bytes_sent: 0,
         bytes_received: 0,
         connected_at_secs: Utc::now().timestamp(),
@@ -562,6 +613,8 @@ async fn run_host_client_session(
     let config_dirty = Arc::new(AtomicBool::new(true));
     let stop_flag = Arc::new(AtomicBool::new(false));
     let target_audio_bps = Arc::new(AtomicU32::new(48_000));
+    let peer_caps = Arc::new(RwLock::new(None::<CodecCapabilitiesMsg>));
+    let udp_fec_active = Arc::new(AtomicBool::new(false));
 
     let init_mon = active_monitors
         .read()
@@ -589,19 +642,27 @@ async fn run_host_client_session(
     let cap_abr = Arc::clone(&abr);
     let cap_info = Arc::clone(&info_arc);
     let cap_audio_bps = Arc::clone(&target_audio_bps);
+    let cap_peer_caps = Arc::clone(&peer_caps);
+    let cap_udp_fec = Arc::clone(&udp_fec_active);
     let cap_mode: CaptureBackendMode = snap.capture_backend.into();
+    let host_hybrid_still_allowed = snap.hybrid_still_enabled;
 
     let capture_thread = std::thread::Builder::new()
         .name(format!("nyan-host-cap-{session_id}"))
         .spawn(move || {
             let mut capturer = ScreenCaptureManager::new(cap_mode);
-            let mut h264_enc: Option<MfH264Encoder> = None;
+            // Initialize DXGI early so its ID3D11Device can be shared with MfVideoEncoder (Stage 3)
+            let _ = capturer.ensure_initialized();
+            let mut mf_enc: Option<MfVideoEncoder> = None;
             let mut tile_enc = TileDeltaEncoder::new();
             let mut cur_codec = VideoCodecType::H264;
+            let mut use_444 = false;
+            let mut hybrid_still_active = false;
             let mut cur_monitor = cap_mon_idx.load(Ordering::Relaxed);
             let mut frame_id: u64 = 0;
             let mut last_frame_sent_at = Instant::now();
             let mut last_change_at = Instant::now();
+            let mut still_frame_sent = true;
 
             while !cap_stop.load(Ordering::Relaxed) && !cap_writer.is_closed() {
                 let loop_start = Instant::now();
@@ -622,11 +683,40 @@ async fn run_host_client_session(
                     cap_cfg_dirty.store(true, Ordering::Relaxed);
                 }
 
-                // Apply SessionConfig changes
+                // Apply SessionConfig / CodecCapabilities changes (Stage 1, 2 & 3)
                 let cfg_snap = *cap_cfg.read();
                 if cap_cfg_dirty.swap(false, Ordering::AcqRel) {
-                    cur_codec = cfg_snap.preferred_codec;
+                    let peer_caps_opt = *cap_peer_caps.read();
+                    cur_codec = if let Some(pc) = peer_caps_opt {
+                        let auto_sel = (pc.flags & CODEC_CAP_FLAG_AUTO_SELECT) != 0;
+                        negotiate_video_codec(
+                            host_encode_caps,
+                            pc.decode_caps,
+                            cfg_snap.preferred_codec,
+                            auto_sel,
+                        )
+                    } else if cfg_snap.preferred_codec == VideoCodecType::TileDelta {
+                        VideoCodecType::TileDelta
+                    } else {
+                        VideoCodecType::H264
+                    };
+
+                    use_444 = cur_codec == VideoCodecType::Hevc
+                        && (host_encode_caps & CODEC_CAP_HEVC_444) != 0
+                        && peer_caps_opt.is_some_and(|pc| {
+                            (pc.decode_caps & CODEC_CAP_HEVC_444) != 0
+                                && (pc.flags & CODEC_CAP_FLAG_PREFER_444) != 0
+                        });
+
+                    hybrid_still_active = host_hybrid_still_allowed
+                        && peer_caps_opt.is_some_and(|pc| {
+                            (pc.decode_caps & CODEC_CAP_HYBRID_STILL) != 0
+                                && (pc.flags & CODEC_CAP_FLAG_ENABLE_HYBRID_STILL) != 0
+                        });
+
                     let mon = capturer.active_monitor();
+                    let init_w = mon.width.max(320) as u32;
+                    let init_h = mon.height.max(240) as u32;
                     cap_abr.lock().set_config(
                         cfg_snap.quality,
                         cfg_snap.target_fps,
@@ -634,24 +724,65 @@ async fn run_host_client_session(
                         mon.height.max(360) as u32,
                         cfg_snap.audio_enabled,
                     );
-                    if cur_codec == VideoCodecType::H264 {
-                        let enc = h264_enc.get_or_insert_with(MfH264Encoder::new);
-                        if !enc.configure(
-                            mon.width.max(320) as u32,
-                            mon.height.max(240) as u32,
-                            cfg_snap.target_fps,
-                            cfg_snap.quality,
-                        ) {
-                            tracing::warn!("MF H.264 unavailable, falling back to Tile-Delta");
+
+                    if cur_codec != VideoCodecType::TileDelta {
+                        // Try requested/negotiated codec, cascading gracefully if HW init fails
+                        let fallback_order: Vec<VideoCodecType> = match cur_codec {
+                            VideoCodecType::Av1 => {
+                                vec![VideoCodecType::Av1, VideoCodecType::Hevc, VideoCodecType::H264]
+                            }
+                            VideoCodecType::Hevc => {
+                                vec![VideoCodecType::Hevc, VideoCodecType::H264]
+                            }
+                            _ => vec![VideoCodecType::H264],
+                        };
+                        let mut initialized = false;
+                        for candidate in fallback_order {
+                            let need_new = mf_enc
+                                .as_ref()
+                                .is_none_or(|e| e.codec_type() != candidate);
+                            if need_new {
+                                let mut fresh = MfVideoEncoder::new(candidate);
+                                fresh.set_prefer_444(
+                                    candidate == VideoCodecType::Hevc && use_444,
+                                );
+                                if let Some(dev) = capturer.d3d11_device() {
+                                    fresh.attach_d3d11_device(dev.clone());
+                                }
+                                mf_enc = Some(fresh);
+                            } else if let Some(enc) = mf_enc.as_mut() {
+                                enc.set_prefer_444(candidate == VideoCodecType::Hevc && use_444);
+                            }
+
+                            if let Some(enc) = mf_enc.as_mut() {
+                                if enc.configure(
+                                    init_w,
+                                    init_h,
+                                    cfg_snap.target_fps,
+                                    cfg_snap.quality,
+                                ) {
+                                    cur_codec = candidate;
+                                    initialized = true;
+                                    break;
+                                }
+                            }
+                            mf_enc = None;
+                        }
+                        if !initialized {
+                            tracing::warn!("All MF video encoders unavailable, falling back to Tile-Delta");
                             cur_codec = VideoCodecType::TileDelta;
                         }
+                    } else {
+                        mf_enc = None;
                     }
+
                     tile_enc.configure(
-                        mon.width.max(320) as u32,
-                        mon.height.max(240) as u32,
+                        init_w,
+                        init_h,
                         cfg_snap.target_fps,
                         cfg_snap.quality,
                     );
+                    still_frame_sent = false;
                     cap_force_key.store(true, Ordering::Relaxed);
                 }
 
@@ -663,11 +794,27 @@ async fn run_host_client_session(
                 cap_writer.set_tcp_send_buffer_size(decision.recommended_tcp_sndbuf_bytes);
                 cap_audio_bps.store(decision.target_audio_bitrate_bps, Ordering::Relaxed);
 
+                let zero_copy_gpu = cur_codec != VideoCodecType::TileDelta
+                    && capturer.is_dxgi_active()
+                    && mf_enc.as_ref().is_some_and(|e| e.is_zero_copy_gpu());
+                let enc_label = if cur_codec == VideoCodecType::TileDelta {
+                    "Tile-Delta".to_string()
+                } else {
+                    mf_enc
+                        .as_ref()
+                        .map(|e| e.encoder_label().to_string())
+                        .unwrap_or_else(|| cur_codec.label().to_string())
+                };
+
                 // Update live dashboard snapshot
                 {
                     let mut info = cap_info.write();
                     info.active_codec = cur_codec;
                     info.active_backend = capturer.active_backend_label().to_string();
+                    info.encoder_label = enc_label;
+                    info.zero_copy_gpu = zero_copy_gpu;
+                    info.udp_fec_active = cap_udp_fec.load(Ordering::Relaxed);
+                    info.fec_recovered_frames = cap_writer.fec_recovered_rx_frames();
                     info.bytes_sent = cap_writer.bytes_sent();
                     info.bytes_received = cap_writer.bytes_received();
                     info.current_fps = decision.effective_fps;
@@ -677,92 +824,252 @@ async fn run_host_client_session(
 
                 let frame_interval_ms = (1000u64 / (decision.effective_fps.max(10) as u64)).max(15);
 
-                // Pre-encode skip when media queue is saturated — preserves H.264 DPB (NO keyframe storm!)
+                // Pre-encode skip when media queue is saturated — preserves video DPB (NO keyframe storm!)
                 let must_key = cap_force_key.load(Ordering::Acquire);
                 if decision.should_skip_encode && !must_key {
                     std::thread::sleep(Duration::from_millis(frame_interval_ms.min(20)));
                     continue;
                 }
 
-                // Capture desktop frame (DXGI returns Ok(None) on static unchanged frames -> 0 bytes!)
                 let cap_timeout = (frame_interval_ms / 2).clamp(4, 16) as u32;
-                let captured_opt = match capturer.capture_frame(cap_timeout, now_ms) {
-                    Ok(opt) => opt,
-                    Err(_) => None,
-                };
 
-                let frame_to_encode = match captured_opt {
-                    Some(f) => {
-                        last_change_at = Instant::now();
-                        Some((f, false))
-                    }
-                    None => {
-                        if must_key {
-                            capturer.last_frame().cloned().map(|mut f| {
-                                f.timestamp_ms = now_ms;
-                                (f, false)
-                            })
-                        } else if cur_codec == VideoCodecType::TileDelta
-                            && tile_enc.needs_progressive_refresh()
-                            && last_change_at.elapsed() >= Duration::from_millis(240)
-                        {
-                            // Progressive crisp refresh once motion settles!
-                            capturer.last_frame().cloned().map(|mut f| {
-                                f.timestamp_ms = now_ms;
-                                (f, true)
-                            })
-                        } else {
-                            None
+                // ---- Stage 3 True Zero-Copy GPU Path: DXGI VRAM Texture -> D3D11 VideoProcessor -> HW MFT ----
+                if zero_copy_gpu {
+                    match capturer.capture_gpu_frame(cap_timeout, now_ms) {
+                        Ok(Some(gpu_f)) => {
+                            last_change_at = Instant::now();
+                            still_frame_sent = false;
+                            cap_abr
+                                .lock()
+                                .set_source_dimensions(gpu_f.width, gpu_f.height);
+                            let force_key_now = cap_force_key.swap(false, Ordering::AcqRel);
+                            let pkt_opt = if let Some(enc) = mf_enc.as_mut() {
+                                enc.set_target_bitrate_bps(decision.target_video_bitrate_bps);
+                                enc.set_render_scale(decision.render_scale);
+                                enc.encode_gpu_texture(
+                                    &gpu_f.texture,
+                                    gpu_f.width,
+                                    gpu_f.height,
+                                    now_ms,
+                                    force_key_now,
+                                )
+                            } else {
+                                None
+                            };
+                            if let Some(pkt) = pkt_opt {
+                                frame_id += 1;
+                                let msg = VideoFrameMsg {
+                                    frame_id,
+                                    timestamp_ms: now_ms,
+                                    codec: pkt.codec,
+                                    width: pkt.width as u16,
+                                    height: pkt.height as u16,
+                                    monitor_index: gpu_f.monitor_index,
+                                    is_key_frame: pkt.is_key_frame,
+                                    payload: pkt.payload,
+                                };
+                                let wire_payload = serialize_video_frame(&msg);
+                                cap_abr
+                                    .lock()
+                                    .on_frame_encoded(frame_id, now_ms, wire_payload.len());
+                                let _ = cap_writer.send_frame(MsgType::VideoFrame, wire_payload);
+                                last_frame_sent_at = Instant::now();
+                            }
+                        }
+                        Err(_) => {
+                            // DXGI surface lost (e.g. UAC / mode change): re-init capturer & re-attach D3D11 device
+                            let _ = capturer.ensure_initialized();
+                            cap_cfg_dirty.store(true, Ordering::Release);
+                        }
+                        Ok(None) => {
+                            if must_key {
+                                if let Some(cpu_f) = capturer.readback_last_gpu_frame(now_ms) {
+                                    cap_abr
+                                        .lock()
+                                        .set_source_dimensions(cpu_f.width, cpu_f.height);
+                                    let _ = cap_force_key.swap(false, Ordering::AcqRel);
+                                    if let Some(enc) = mf_enc.as_mut() {
+                                        enc.set_target_bitrate_bps(decision.target_video_bitrate_bps);
+                                        enc.set_render_scale(decision.render_scale);
+                                        if let Some(pkt) = enc.encode(&cpu_f, true) {
+                                            frame_id += 1;
+                                            let msg = VideoFrameMsg {
+                                                frame_id,
+                                                timestamp_ms: now_ms,
+                                                codec: pkt.codec,
+                                                width: pkt.width as u16,
+                                                height: pkt.height as u16,
+                                                monitor_index: cpu_f.monitor_index,
+                                                is_key_frame: pkt.is_key_frame,
+                                                payload: pkt.payload,
+                                            };
+                                            let wire_payload = serialize_video_frame(&msg);
+                                            cap_abr
+                                                .lock()
+                                                .on_frame_encoded(frame_id, now_ms, wire_payload.len());
+                                            let _ = cap_writer.send_frame(MsgType::VideoFrame, wire_payload);
+                                            last_frame_sent_at = Instant::now();
+                                        }
+                                    }
+                                }
+                            } else if hybrid_still_active
+                                && !still_frame_sent
+                                && !use_444
+                                && last_change_at.elapsed() >= Duration::from_millis(260)
+                                && media_backlog < 32 * 1024
+                            {
+                                // Stage 2: Lazy 1-frame readback + 4:4:4 crisp lossless/Q92 StillFrame!
+                                if let Some(cpu_f) = capturer.readback_last_gpu_frame(now_ms) {
+                                    let max_still_bytes = ((decision.target_video_bitrate_bps / 8) / 3)
+                                        .clamp(48_000, 384_000) as usize;
+                                    if let Some(pkt) =
+                                        tile_enc.encode_crisp_still_frame(&cpu_f, max_still_bytes)
+                                    {
+                                        frame_id += 1;
+                                        let msg = VideoFrameMsg {
+                                            frame_id,
+                                            timestamp_ms: now_ms,
+                                            codec: VideoCodecType::TileDelta,
+                                            width: pkt.width as u16,
+                                            height: pkt.height as u16,
+                                            monitor_index: cpu_f.monitor_index,
+                                            is_key_frame: true,
+                                            payload: pkt.payload,
+                                        };
+                                        let wire_payload = serialize_video_frame(&msg);
+                                        cap_abr
+                                            .lock()
+                                            .on_frame_encoded(frame_id, now_ms, wire_payload.len());
+                                        let _ = cap_writer.send_frame(MsgType::StillFrame, wire_payload);
+                                        still_frame_sent = true;
+                                        last_frame_sent_at = Instant::now();
+                                    }
+                                }
+                            } else if last_frame_sent_at.elapsed() >= Duration::from_secs(5) {
+                                std::thread::sleep(Duration::from_millis(12));
+                            }
                         }
                     }
-                };
+                } else {
+                    // ---- CPU Path (GDI, Tile-Delta, or software MFT) ----
+                    let captured_opt = match capturer.capture_frame(cap_timeout, now_ms) {
+                        Ok(opt) => opt,
+                        Err(_) => None,
+                    };
 
-                if let Some((frame, is_progressive_refresh)) = frame_to_encode {
-                    cap_abr
-                        .lock()
-                        .set_source_dimensions(frame.width, frame.height);
-
-                    let force_key_now = cap_force_key.swap(false, Ordering::AcqRel);
-                    let encoded_opt = if cur_codec == VideoCodecType::H264 {
-                        if let Some(enc) = h264_enc.as_mut() {
-                            enc.set_target_bitrate_bps(decision.target_video_bitrate_bps);
-                            enc.set_render_scale(decision.render_scale);
-                            enc.encode(&frame, force_key_now)
-                        } else {
-                            None
+                    let mut emit_still_frame = false;
+                    let frame_to_encode = match captured_opt {
+                        Some(f) => {
+                            last_change_at = Instant::now();
+                            still_frame_sent = false;
+                            Some((f, false))
                         }
-                    } else {
-                        tile_enc.set_target_bitrate_bps(decision.target_video_bitrate_bps);
-                        tile_enc.set_render_scale(decision.render_scale);
-                        if is_progressive_refresh {
-                            tile_enc.encode_progressive_refresh(&frame)
-                        } else {
-                            tile_enc.encode(&frame, force_key_now)
+                        None => {
+                            if must_key {
+                                capturer.last_frame().cloned().map(|mut f| {
+                                    f.timestamp_ms = now_ms;
+                                    (f, false)
+                                })
+                            } else if cur_codec == VideoCodecType::TileDelta
+                                && tile_enc.needs_progressive_refresh()
+                                && last_change_at.elapsed() >= Duration::from_millis(240)
+                            {
+                                capturer.last_frame().cloned().map(|mut f| {
+                                    f.timestamp_ms = now_ms;
+                                    (f, true)
+                                })
+                            } else if cur_codec != VideoCodecType::TileDelta
+                                && hybrid_still_active
+                                && !still_frame_sent
+                                && !use_444
+                                && last_change_at.elapsed() >= Duration::from_millis(260)
+                                && media_backlog < 32 * 1024
+                            {
+                                emit_still_frame = true;
+                                capturer.last_frame().cloned().map(|mut f| {
+                                    f.timestamp_ms = now_ms;
+                                    (f, false)
+                                })
+                            } else {
+                                None
+                            }
                         }
                     };
 
-                    if let Some(pkt) = encoded_opt {
-                        frame_id += 1;
-                        let msg = VideoFrameMsg {
-                            frame_id,
-                            timestamp_ms: now_ms,
-                            codec: pkt.codec,
-                            width: pkt.width as u16,
-                            height: pkt.height as u16,
-                            monitor_index: frame.monitor_index,
-                            is_key_frame: pkt.is_key_frame,
-                            payload: pkt.payload,
-                        };
-                        let wire_payload = serialize_video_frame(&msg);
+                    if let Some((frame, is_progressive_refresh)) = frame_to_encode {
                         cap_abr
                             .lock()
-                            .on_frame_encoded(frame_id, now_ms, wire_payload.len());
-                        let _ = cap_writer.send_frame(MsgType::VideoFrame, wire_payload);
-                        last_frame_sent_at = Instant::now();
+                            .set_source_dimensions(frame.width, frame.height);
+
+                        if emit_still_frame {
+                            let max_still_bytes = ((decision.target_video_bitrate_bps / 8) / 3)
+                                .clamp(48_000, 384_000) as usize;
+                            if let Some(pkt) =
+                                tile_enc.encode_crisp_still_frame(&frame, max_still_bytes)
+                            {
+                                frame_id += 1;
+                                let msg = VideoFrameMsg {
+                                    frame_id,
+                                    timestamp_ms: now_ms,
+                                    codec: VideoCodecType::TileDelta,
+                                    width: pkt.width as u16,
+                                    height: pkt.height as u16,
+                                    monitor_index: frame.monitor_index,
+                                    is_key_frame: true,
+                                    payload: pkt.payload,
+                                };
+                                let wire_payload = serialize_video_frame(&msg);
+                                cap_abr
+                                    .lock()
+                                    .on_frame_encoded(frame_id, now_ms, wire_payload.len());
+                                let _ = cap_writer.send_frame(MsgType::StillFrame, wire_payload);
+                                still_frame_sent = true;
+                                last_frame_sent_at = Instant::now();
+                            }
+                        } else {
+                            let force_key_now = cap_force_key.swap(false, Ordering::AcqRel);
+                            let encoded_opt = if cur_codec != VideoCodecType::TileDelta {
+                                if let Some(enc) = mf_enc.as_mut() {
+                                    enc.set_target_bitrate_bps(decision.target_video_bitrate_bps);
+                                    enc.set_render_scale(decision.render_scale);
+                                    enc.encode(&frame, force_key_now)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                tile_enc.set_target_bitrate_bps(decision.target_video_bitrate_bps);
+                                tile_enc.set_render_scale(decision.render_scale);
+                                if is_progressive_refresh {
+                                    tile_enc.encode_progressive_refresh(&frame)
+                                } else {
+                                    tile_enc.encode(&frame, force_key_now)
+                                }
+                            };
+
+                            if let Some(pkt) = encoded_opt {
+                                frame_id += 1;
+                                let msg = VideoFrameMsg {
+                                    frame_id,
+                                    timestamp_ms: now_ms,
+                                    codec: pkt.codec,
+                                    width: pkt.width as u16,
+                                    height: pkt.height as u16,
+                                    monitor_index: frame.monitor_index,
+                                    is_key_frame: pkt.is_key_frame,
+                                    payload: pkt.payload,
+                                };
+                                let wire_payload = serialize_video_frame(&msg);
+                                cap_abr
+                                    .lock()
+                                    .on_frame_encoded(frame_id, now_ms, wire_payload.len());
+                                let _ = cap_writer.send_frame(MsgType::VideoFrame, wire_payload);
+                                last_frame_sent_at = Instant::now();
+                            }
+                        }
+                    } else if last_frame_sent_at.elapsed() >= Duration::from_secs(5) {
+                        // Nothing changed for 5s; sleep gently
+                        std::thread::sleep(Duration::from_millis(12));
                     }
-                } else if last_frame_sent_at.elapsed() >= Duration::from_secs(5) {
-                    // Nothing changed for 5s; sleep gently
-                    std::thread::sleep(Duration::from_millis(12));
                 }
 
                 // Pace capture loop to effective_fps
@@ -905,6 +1212,19 @@ async fn run_host_client_session(
                         if let Ok(new_cfg) = deserialize_session_config(&frame.payload) {
                             *active_config.write() = new_cfg;
                             config_dirty.store(true, Ordering::Release);
+                        }
+                    }
+                    MsgType::CodecCapabilities => {
+                        if let Ok(pc) = deserialize_codec_capabilities(&frame.payload) {
+                            *peer_caps.write() = Some(pc);
+                            config_dirty.store(true, Ordering::Release);
+                            if writer.is_udp() {
+                                let want_fec = snap.udp_fec_datagrams_enabled
+                                    && (pc.decode_caps & CODEC_CAP_UDP_MEDIA_DATAGRAM) != 0
+                                    && (pc.flags & CODEC_CAP_FLAG_ENABLE_UDP_FEC) != 0;
+                                writer.enable_udp_media_datagrams(want_fec);
+                                udp_fec_active.store(want_fec, Ordering::Relaxed);
+                            }
                         }
                     }
                     MsgType::SwitchMonitor => {

@@ -45,8 +45,14 @@ use std::time::{Duration, Instant};
 actions!(
     remote_session,
     [
+        CodecAuto,
+        CodecAv1,
+        CodecHevc,
         CodecH264,
         CodecTileDelta,
+        ToggleHybridStill,
+        TogglePrefer444,
+        ToggleUdpFec,
         QualitySmooth,
         QualityBalanced,
         QualityHigh,
@@ -182,6 +188,23 @@ impl RemoteSessionWindow {
         f(&mut cfg);
         self.telemetry.config = cfg;
         self.session.update_config(cfg);
+        cx.notify();
+    }
+
+    fn update_session_caps(
+        &mut self,
+        auto_select: bool,
+        hybrid_still: bool,
+        prefer_444: bool,
+        udp_fec: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.telemetry.auto_select_codec = auto_select;
+        self.telemetry.hybrid_still_enabled = hybrid_still;
+        self.telemetry.prefer_hevc_444 = prefer_444;
+        self.telemetry.udp_fec_enabled = udp_fec;
+        self.session
+            .update_capabilities(auto_select, hybrid_still, prefer_444, udp_fec);
         cx.notify();
     }
 
@@ -360,10 +383,24 @@ impl RemoteSessionWindow {
         } else {
             tel.peer_name.clone()
         };
+        let transport_badge = if tel.udp_fec_active {
+            if tel.fec_recovered_frames > 0 {
+                format!("{}+FEC({}修)", tel.transport_label, tel.fec_recovered_frames)
+            } else {
+                format!("{}+FEC", tel.transport_label)
+            }
+        } else {
+            tel.transport_label.clone()
+        };
+        let codec_badge = if tel.still_frame_active {
+            format!("{}+4:4:4静帧", tel.active_codec.label())
+        } else {
+            tel.active_codec.label().to_string()
+        };
         let metrics_label = format!(
             "{} · {} · {:.0} FPS · {} ms · {:.2} Mbps · {}×{}",
-            tel.transport_label,
-            tel.active_codec.label(),
+            transport_badge,
+            codec_badge,
             tel.fps,
             tel.rtt_ms,
             tel.recv_mbps,
@@ -372,6 +409,10 @@ impl RemoteSessionWindow {
         );
 
         let cur_cfg = tel.config;
+        let auto_codec = tel.auto_select_codec;
+        let hybrid_still = tel.hybrid_still_enabled;
+        let prefer_444 = tel.prefer_hevc_444;
+        let udp_fec = tel.udp_fec_enabled;
         let monitors = tel.monitors.clone();
         let active_mon = tel.active_monitor;
         let is_muted = tel.muted;
@@ -445,14 +486,47 @@ impl RemoteSessionWindow {
                             .dropdown_menu(move |menu, _, _| {
                                 menu.label("视频编码")
                                     .menu_with_check(
+                                        "自动最优 (AV1 > H.265 > H.264)",
+                                        auto_codec,
+                                        Box::new(CodecAuto),
+                                    )
+                                    .menu_with_check(
+                                        "AV1 硬件编码",
+                                        !auto_codec && cur_cfg.preferred_codec == VideoCodecType::Av1,
+                                        Box::new(CodecAv1),
+                                    )
+                                    .menu_with_check(
+                                        "H.265 (HEVC) 硬件编码",
+                                        !auto_codec && cur_cfg.preferred_codec == VideoCodecType::Hevc,
+                                        Box::new(CodecHevc),
+                                    )
+                                    .menu_with_check(
                                         "H.264 硬件低延迟流",
-                                        cur_cfg.preferred_codec == VideoCodecType::H264,
+                                        !auto_codec && cur_cfg.preferred_codec == VideoCodecType::H264,
                                         Box::new(CodecH264),
                                     )
                                     .menu_with_check(
                                         "Tile-Delta 清晰模式",
-                                        cur_cfg.preferred_codec == VideoCodecType::TileDelta,
+                                        !auto_codec
+                                            && cur_cfg.preferred_codec == VideoCodecType::TileDelta,
                                         Box::new(CodecTileDelta),
+                                    )
+                                    .separator()
+                                    .label("画质增强与传输")
+                                    .menu_with_check(
+                                        "静止画面 4:4:4 清晰补帧 (Hybrid)",
+                                        hybrid_still,
+                                        Box::new(ToggleHybridStill),
+                                    )
+                                    .menu_with_check(
+                                        "优先 H.265 4:4:4 色度",
+                                        prefer_444,
+                                        Box::new(TogglePrefer444),
+                                    )
+                                    .menu_with_check(
+                                        "P2P UDP 零阻塞 + RS-FEC",
+                                        udp_fec,
+                                        Box::new(ToggleUdpFec),
                                     )
                                     .separator()
                                     .label("画质档位")
@@ -609,11 +683,89 @@ impl Render for RemoteSessionWindow {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &CodecAuto, _, cx| {
+                let t = &this.telemetry;
+                this.update_session_caps(
+                    true,
+                    t.hybrid_still_enabled,
+                    t.prefer_hevc_444,
+                    t.udp_fec_enabled,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|this, _: &CodecAv1, _, cx| {
+                let t = &this.telemetry;
+                this.update_session_caps(
+                    false,
+                    t.hybrid_still_enabled,
+                    t.prefer_hevc_444,
+                    t.udp_fec_enabled,
+                    cx,
+                );
+                this.update_session_cfg(|c| c.preferred_codec = VideoCodecType::Av1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CodecHevc, _, cx| {
+                let t = &this.telemetry;
+                this.update_session_caps(
+                    false,
+                    t.hybrid_still_enabled,
+                    t.prefer_hevc_444,
+                    t.udp_fec_enabled,
+                    cx,
+                );
+                this.update_session_cfg(|c| c.preferred_codec = VideoCodecType::Hevc, cx);
+            }))
             .on_action(cx.listener(|this, _: &CodecH264, _, cx| {
+                let t = &this.telemetry;
+                this.update_session_caps(
+                    false,
+                    t.hybrid_still_enabled,
+                    t.prefer_hevc_444,
+                    t.udp_fec_enabled,
+                    cx,
+                );
                 this.update_session_cfg(|c| c.preferred_codec = VideoCodecType::H264, cx);
             }))
             .on_action(cx.listener(|this, _: &CodecTileDelta, _, cx| {
+                let t = &this.telemetry;
+                this.update_session_caps(
+                    false,
+                    t.hybrid_still_enabled,
+                    t.prefer_hevc_444,
+                    t.udp_fec_enabled,
+                    cx,
+                );
                 this.update_session_cfg(|c| c.preferred_codec = VideoCodecType::TileDelta, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleHybridStill, _, cx| {
+                let t = &this.telemetry;
+                this.update_session_caps(
+                    t.auto_select_codec,
+                    !t.hybrid_still_enabled,
+                    t.prefer_hevc_444,
+                    t.udp_fec_enabled,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|this, _: &TogglePrefer444, _, cx| {
+                let t = &this.telemetry;
+                this.update_session_caps(
+                    t.auto_select_codec,
+                    t.hybrid_still_enabled,
+                    !t.prefer_hevc_444,
+                    t.udp_fec_enabled,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|this, _: &ToggleUdpFec, _, cx| {
+                let t = &this.telemetry;
+                this.update_session_caps(
+                    t.auto_select_codec,
+                    t.hybrid_still_enabled,
+                    t.prefer_hevc_444,
+                    !t.udp_fec_enabled,
+                    cx,
+                );
             }))
             .on_action(cx.listener(|this, _: &QualitySmooth, _, cx| {
                 this.update_session_cfg(|c| c.quality = QualityPreset::Smooth, cx);
