@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_override:
-        description: '测试打包版本号（仅 workflow_dispatch 时用于命名，不创建 Release，例如 v0.1.0）'
+        description: '测试打包版本号（仅 workflow_dispatch 时用于命名，不创建 Release，例如 v0.2.0）'
         required: false
-        default: 'v0.1.0'
+        default: 'v0.2.0'
 
 permissions:
   contents: write
@@ -20,11 +20,20 @@ concurrency:
 
 jobs:
   build-and-release:
-    name: Build Windows Release (MSVC2022 + Qt6)
+    name: Build Windows Release (Rust + GPUI Kit)
     runs-on: windows-latest
     steps:
-      - name: Checkout repository
+      - name: Checkout Nyan-Desk
         uses: actions/checkout@v4
+        with:
+          path: Nyan-Desk
+
+      - name: Checkout Nyan-Desk-Core
+        uses: actions/checkout@v4
+        with:
+          repository: ayaya-any/Nyan-Desk-Core
+          ref: master
+          path: Nyan-Desk-Core
 
       - name: Resolve release version
         id: meta
@@ -35,114 +44,72 @@ jobs:
             $tag = $env:GITHUB_REF_NAME
           } else {
             $tag = "${{ github.event.inputs.tag_override }}"
-            if ([string]::IsNullOrWhiteSpace($tag)) { $tag = 'v0.1.0' }
+            if ([string]::IsNullOrWhiteSpace($tag)) { $tag = 'v0.2.0' }
           }
           $fullVersion = $tag.TrimStart('v')
           $baseVersion = ($fullVersion -split '-')[0]
           if ($baseVersion -notmatch '^\d+\.\d+\.\d+$') {
-            $baseVersion = '0.1.0'
+            $baseVersion = '0.2.0'
           }
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "full_version=$fullVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "base_version=$baseVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          Write-Output "Resolved tag=$tag, full_version=$fullVersion, cmake_version=$baseVersion"
+          Write-Output "Resolved tag=$tag, full_version=$fullVersion, base_version=$baseVersion"
 
-      - name: Install Qt 6 (MSVC 2022 x64)
-        id: install-qt
-        uses: jurplel/install-qt-action@v4
-        with:
-          version: '6.8.3'
-          host: 'windows'
-          target: 'desktop'
-          arch: 'win64_msvc2022_64'
-          dir: '${{ github.workspace }}/qt'
-          cache: true
+      - name: Verify Cargo.toml version matches release tag
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $content = Get-Content "Nyan-Desk/Cargo.toml" -Raw
+          if ($content -match 'version\s*=\s*"([^"]+)"') {
+            $cargoVer = $Matches[1]
+            $tagVer = "${{ steps.meta.outputs.full_version }}"
+            $tagBase = "${{ steps.meta.outputs.base_version }}"
+            if ($cargoVer -ne $tagVer -and $cargoVer -ne $tagBase) {
+              Write-Warning "Cargo.toml version ($cargoVer) differs from tag ($tagVer)"
+            }
+          }
 
       - name: Setup MSVC 2022 developer environment
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: amd64
 
-      - name: Ensure Ninja & resolve Qt root path
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            Nyan-Desk
+            Nyan-Desk-Core
+
+      - name: Run Nyan-Desk-Core unit & multi-NAT tests
         shell: pwsh
+        working-directory: Nyan-Desk-Core
         run: |
           $ErrorActionPreference = 'Stop'
+          cargo test --workspace
 
-          # 1. Resolve Qt root directory (install-qt-action@v4 exports QT_ROOT_DIR)
-          $qtRoot = $env:QT_ROOT_DIR
-          if ([string]::IsNullOrWhiteSpace($qtRoot)) {
-            $qtRoot = $env:Qt6_DIR
-          }
-          if ([string]::IsNullOrWhiteSpace($qtRoot) -or !(Test-Path $qtRoot)) {
-            $cfg = Get-ChildItem -Path "${{ github.workspace }}\qt" -Recurse -Filter "Qt6Config.cmake" -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($cfg) {
-              $qtRoot = (Resolve-Path (Join-Path $cfg.DirectoryName "..\..\..")).Path
-            }
-          }
-          if ([string]::IsNullOrWhiteSpace($qtRoot) -or !(Test-Path $qtRoot)) {
-            throw "Failed to locate installed Qt 6 directory"
-          }
-          "NYAN_QT_ROOT=$qtRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          Write-Output "Resolved NYAN_QT_ROOT=$qtRoot"
-
-          # 2. Ensure Ninja is available in PATH
-          $ninjaCmd = Get-Command ninja -ErrorAction SilentlyContinue
-          if (-not $ninjaCmd) {
-            $vsNinja = Get-ChildItem -Path "C:\Program Files\Microsoft Visual Studio" -Recurse -Filter "ninja.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($vsNinja) {
-              $vsNinja.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
-              Write-Output "Added Visual Studio bundled Ninja to PATH: $($vsNinja.DirectoryName)"
-            } else {
-              Write-Output "Ninja not found in PATH or VS installation; installing via Chocolatey..."
-              choco install ninja -y --no-progress
-            }
-          } else {
-            Write-Output "Using Ninja: $($ninjaCmd.Source)"
-          }
-
-      - name: Configure CMake (Release)
+      - name: Run headless GPUI Kit UI smoke test
         shell: pwsh
+        working-directory: Nyan-Desk
         run: |
           $ErrorActionPreference = 'Stop'
-          Write-Output "Using NYAN_QT_ROOT=$env:NYAN_QT_ROOT"
-          cmake --version
-          ninja --version
-          cmake -S . -B build/release -G Ninja `
-            -DCMAKE_BUILD_TYPE=Release `
-            -DCMAKE_C_COMPILER=cl `
-            -DCMAKE_CXX_COMPILER=cl `
-            -DCMAKE_PREFIX_PATH="$env:NYAN_QT_ROOT" `
-            -DNYANDESK_VERSION="${{ steps.meta.outputs.base_version }}"
+          cargo test -p nyan-desktop --test ui_tests
 
-      - name: Build NyanDesk & NyanDeskTests
+      - name: Build Release binary (NyanDesk.exe)
         shell: pwsh
+        working-directory: Nyan-Desk
         run: |
           $ErrorActionPreference = 'Stop'
-          cmake --build build/release --config Release --parallel
+          cargo build --release --bin NyanDesk
 
-      - name: Run headless core unit tests
-        shell: pwsh
-        env:
-          QT_QPA_PLATFORM: offscreen
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $env:PATH = "$env:NYAN_QT_ROOT\bin;$env:PATH"
-          $env:QT_PLUGIN_PATH = "$env:NYAN_QT_ROOT\plugins"
-          & build/release/NyanDeskTests.exe -o -,txt `
-            testCryptoEcdhAndAesGcm `
-            testEcdsaIdentityAndPbkdf2 `
-            testProtocolRoundTrip `
-            testTileDeltaCodec `
-            testAudioImaAdpcmCodec `
-            testAudioOpusCodec `
-            testIpv6EndpointParsingAndPriority `
-            testSecureConnectionPriorityPreemption `
-            testMainWindowUiSmoke `
-            testReliableUdpHolePunchAndStream `
-            testAccountEntryVisibilityFollowsRelayConfig `
-            testClientHelloSameAccountProofWireCompat
-
-      - name: Deploy Qt runtime & package portable ZIP
+      - name: Package portable ZIP & SHA256SUMS
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -151,17 +118,9 @@ jobs:
           $stageDir = Join-Path "dist" $pkgName
           New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
 
-          Copy-Item "build/release/NyanDesk.exe" -Destination $stageDir
-          Copy-Item "README.md" -Destination $stageDir
-
-          $windeployqt = Join-Path "$env:NYAN_QT_ROOT\bin" "windeployqt.exe"
-          & $windeployqt --release --no-translations --no-opengl-sw --compiler-runtime (Join-Path $stageDir "NyanDesk.exe")
-
-          # Ensure Qt TLS Schannel plugin is deployed for TLS 1.3 signaling
-          $qtTlsDir = Join-Path "$env:NYAN_QT_ROOT\plugins" "tls"
-          $dstTlsDir = Join-Path $stageDir "tls"
-          if ((Test-Path $qtTlsDir) -and !(Test-Path $dstTlsDir)) {
-            Copy-Item $qtTlsDir -Destination $dstTlsDir -Recurse
+          Copy-Item "Nyan-Desk/target/release/NyanDesk.exe" -Destination $stageDir
+          if (Test-Path "Nyan-Desk/README.md") {
+            Copy-Item "Nyan-Desk/README.md" -Destination $stageDir
           }
 
           New-Item -ItemType Directory -Path "release-assets" -Force | Out-Null
@@ -190,10 +149,15 @@ jobs:
           body: |
             ## Nyan-Desk ${{ steps.meta.outputs.tag }} (Windows x64)
 
-            Windows 11 Fluent Design 远程桌面客户端（一体化主控 / 被控）绿色便携版发布包。
+            全新 **Rust + GPUI Kit** 原生远程桌面客户端（一体化主控 / 被控）单文件绿色便携版发布包。
+
+            ### 核心特性
+            - **高帧率与低延时编解码**：支持最高 120 FPS、D3D11 零拷贝 HEVC / AV1 / H.264 硬件编解码、4:4:4 无损静帧补偿与动态画质自适应调节（ABR）
+            - **高成功率多 NAT 穿透**：3 端口 STUN 步长探测、UPnP / NAT-PMP / PCP 主动端口映射、线性端口预测（`PortPredict`）、生日悖论多口喷洒（`BirthdaySpray`）、IPv6 双栈优先及 TCP 同时打开
+            - **秒连中继 + 无感热升级**：优先 150 ms 级秒连加密中继出画面，后台并行穿透成功后经 `"NYUP"` HMAC-SHA256 双向鉴权零丢帧热切至 P2P 直连（含 UDP RS-FEC 抗丢包）
 
             ### 产物说明
-            - `Nyan-Desk-${{ steps.meta.outputs.tag }}-windows-x64.zip`：解压后直接运行 `NyanDesk.exe`（已内含全部 Qt 6 与运行时依赖）
+            - `Nyan-Desk-${{ steps.meta.outputs.tag }}-windows-x64.zip`：解压即运行 `NyanDesk.exe`（零 Qt 依赖，纯原生单文件）
             - `SHA256SUMS.txt`：发布包 SHA-256 校验值
           files: |
             release-assets/*
