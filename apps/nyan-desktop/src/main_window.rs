@@ -2103,10 +2103,10 @@ impl MainWindow {
             ))
             .child(setting_row(
                 "默认目标帧率",
-                "主控端连接时请求的默认最大帧率（ABR 优先保障低延迟和帧率）".to_string(),
+                "主控端连接时请求的默认最大帧率（支持最高 120 FPS，ABR 优先保障低延迟和帧率）".to_string(),
                 h_flex()
                     .gap_1()
-                    .children([15u8, 30, 60].into_iter().map(|fps| {
+                    .children([15u8, 30, 60, 90, 120].into_iter().map(|fps| {
                         let active = snap.target_fps == fps;
                         Button::new(("set-fps", fps as usize))
                             .small()

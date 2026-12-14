@@ -14,6 +14,51 @@ pub use nyan_win_media::{probe_hardware_video_caps, HardwareVideoCaps};
 pub use rendezvous::*;
 pub use settings::*;
 
+/// RAII guard that requests 1 ms multimedia timer resolution on Windows (`timeBeginPeriod(1)`),
+/// preventing the default 15.6 ms system clock tick from capping capture/encode/UI loops below 120 FPS.
+pub struct HighResTimerGuard {
+    #[cfg(windows)]
+    active: bool,
+}
+
+#[cfg(windows)]
+#[link(name = "winmm")]
+extern "system" {
+    fn timeBeginPeriod(uPeriod: u32) -> u32;
+    fn timeEndPeriod(uPeriod: u32) -> u32;
+}
+
+impl HighResTimerGuard {
+    pub fn new() -> Self {
+        #[cfg(windows)]
+        {
+            let ok = unsafe { timeBeginPeriod(1) == 0 };
+            Self { active: ok }
+        }
+        #[cfg(not(windows))]
+        {
+            Self {}
+        }
+    }
+}
+
+impl Default for HighResTimerGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if self.active {
+            unsafe {
+                timeEndPeriod(1);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

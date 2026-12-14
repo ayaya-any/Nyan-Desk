@@ -218,7 +218,7 @@ impl AppSettings {
         if data.listen_port < 1024 {
             data.listen_port = DEFAULT_LISTEN_PORT;
         }
-        data.target_fps = data.target_fps.clamp(15, 60);
+        data.target_fps = data.target_fps.clamp(15, 120);
 
         let identity_kp = B64
             .decode(data.identity_pkcs8_b64.trim())

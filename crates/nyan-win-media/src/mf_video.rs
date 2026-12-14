@@ -321,7 +321,7 @@ pub struct MfVideoEncoder {
     applied_bitrate_bps: u32,
     dynamic_quality_level: u8,
     applied_quality_level: u8,
-    last_timestamp_ms: i64,
+    last_sample_time_100ns: i64,
     frame_counter: u64,
 
     // Pre-allocated reusable CPU fallback buffers
@@ -367,7 +367,7 @@ impl MfVideoEncoder {
             applied_bitrate_bps: 0,
             dynamic_quality_level: 85,
             applied_quality_level: 0,
-            last_timestamp_ms: 0,
+            last_sample_time_100ns: 0,
             frame_counter: 0,
             cpu_yuv_buf: Vec::new(),
             input_sample: None,
@@ -598,8 +598,17 @@ impl MfVideoEncoder {
             VideoCodecType::Av1 | VideoCodecType::TileDelta => {}
         }
 
+        let mut mft_fps = self.fps as u32;
         if mft.SetOutputType(0, &out_type, 0).is_err() {
-            return false;
+            if mft_fps > 60 {
+                mft_fps = 60;
+                let _ = out_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u64_attr(mft_fps, 1));
+                if mft.SetOutputType(0, &out_type, 0).is_err() {
+                    return false;
+                }
+            } else {
+                return false;
+            }
         }
 
         let in_subtype = if use_ayuv_444 {
@@ -614,7 +623,7 @@ impl MfVideoEncoder {
         let _ = in_type.SetGUID(&MF_MT_SUBTYPE, &in_subtype);
         let _ = in_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32);
         let _ = in_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64_attr(w, h));
-        let _ = in_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u64_attr(self.fps as u32, 1));
+        let _ = in_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u64_attr(mft_fps, 1));
         let _ = in_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64_attr(1, 1));
         let stride = if use_ayuv_444 { w * 4 } else { w };
         let _ = in_type.SetUINT32(&MF_MT_DEFAULT_STRIDE, stride);
@@ -641,12 +650,12 @@ impl MfVideoEncoder {
             set_codec_u32(
                 api,
                 &CODECAPI_AVEncCommonMaxBitRate,
-                (self.target_bitrate_bps as u64 * 5 / 4).min(30_000_000) as u32,
+                (self.target_bitrate_bps as u64 * 5 / 4).min(40_000_000) as u32,
             );
             set_codec_u32(
                 api,
                 &CODECAPI_AVEncCommonBufferSize,
-                (self.target_bitrate_bps / 16).clamp(16_384, 512_000),
+                (self.target_bitrate_bps / 16).clamp(16_384, 1_024_000),
             );
             set_codec_u32(api, &CODECAPI_AVEncMPVDefaultBPictureCount, 0);
             set_codec_bool(api, &CODECAPI_AVLowLatencyMode, true);
@@ -657,7 +666,7 @@ impl MfVideoEncoder {
             set_codec_u32(
                 api,
                 &CODECAPI_AVEncMPVGOPSize,
-                (self.fps as u32 * 10).clamp(120, 600),
+                (self.fps as u32 * 10).clamp(120, 1200),
             );
 
             // Stage 3: Enable Gradual Intra Refresh (eliminates huge periodic IDR spikes on low-BW links!)
@@ -665,7 +674,7 @@ impl MfVideoEncoder {
                 .IsSupported(&CODECAPI_AVEncVideoGradualIntraRefresh)
                 .is_ok()
             {
-                let refresh_wave = (self.fps as u32 * 2).clamp(30, 120);
+                let refresh_wave = (self.fps as u32 * 2).clamp(30, 240);
                 let var = VARIANT::from(refresh_wave);
                 if api
                     .SetValue(&CODECAPI_AVEncVideoGradualIntraRefresh, &var)
@@ -797,12 +806,12 @@ impl MfVideoEncoder {
                 set_codec_u32(
                     api,
                     &CODECAPI_AVEncCommonMaxBitRate,
-                    (self.target_bitrate_bps as u64 * 5 / 4).min(30_000_000) as u32,
+                    (self.target_bitrate_bps as u64 * 5 / 4).min(40_000_000) as u32,
                 );
                 set_codec_u32(
                     api,
                     &CODECAPI_AVEncCommonBufferSize,
-                    (self.target_bitrate_bps / vbv_div).clamp(12_288, 512_000),
+                    (self.target_bitrate_bps / vbv_div).clamp(12_288, 1_024_000),
                 );
             }
             self.applied_bitrate_bps = self.target_bitrate_bps;
@@ -839,7 +848,7 @@ impl MfVideoEncoder {
                 set_codec_u32(
                     api,
                     &CODECAPI_AVEncCommonBufferSize,
-                    (self.target_bitrate_bps / vbv_div).clamp(12_288, 512_000),
+                    (self.target_bitrate_bps / vbv_div).clamp(12_288, 1_024_000),
                 );
             }
             self.applied_quality_level = self.dynamic_quality_level;
@@ -848,14 +857,16 @@ impl MfVideoEncoder {
 
     fn compute_sample_timing(&mut self, timestamp_ms: i64) -> (i64, i64) {
         let frame_dur_100ns = 10_000_000i64 / (self.fps.max(10) as i64);
-        let ts_ms = if timestamp_ms > self.last_timestamp_ms {
-            timestamp_ms
+        let incoming_100ns = timestamp_ms.saturating_mul(10_000);
+        let sample_time = if self.frame_counter == 0 || incoming_100ns > self.last_sample_time_100ns
+        {
+            incoming_100ns
         } else {
-            self.last_timestamp_ms + (1000 / self.fps.max(10) as i64).max(1)
+            self.last_sample_time_100ns + frame_dur_100ns
         };
-        self.last_timestamp_ms = ts_ms;
+        self.last_sample_time_100ns = sample_time;
         self.frame_counter += 1;
-        (ts_ms * 10_000, frame_dur_100ns)
+        (sample_time, frame_dur_100ns)
     }
 
     /// Stage 3 Zero-Copy GPU encode entrypoint: accepts a GPU-resident BGRA `ID3D11Texture2D`
@@ -1106,7 +1117,7 @@ impl MfVideoEncoder {
 
 impl VideoEncoder for MfVideoEncoder {
     fn configure(&mut self, width: u32, height: u32, fps: u8, quality: QualityPreset) -> bool {
-        let clamped_fps = fps.clamp(10, 60);
+        let clamped_fps = fps.clamp(10, 120);
         let new_bps = codec_bitrate_for_preset(self.codec, quality, width, height, clamped_fps);
         let need_rebuild = !self.configured
             || width != self.src_width
@@ -1128,7 +1139,7 @@ impl VideoEncoder for MfVideoEncoder {
     }
 
     fn set_target_bitrate_bps(&mut self, bps: u32) {
-        self.target_bitrate_bps = bps.clamp(150_000, 30_000_000);
+        self.target_bitrate_bps = bps.clamp(150_000, 40_000_000);
         if self.configured {
             self.apply_dynamic_bitrate_if_needed();
         }
@@ -1637,8 +1648,8 @@ impl VideoDecoder for MfVideoDecoder {
             let _ = in_buf.SetCurrentLength(frame.payload.len() as u32);
             let _ = sample.AddBuffer(&in_buf);
             let _ = sample.SetSampleTime(self.pts_100ns);
-            let _ = sample.SetSampleDuration(166_667);
-            self.pts_100ns += 166_667;
+            let _ = sample.SetSampleDuration(83_333);
+            self.pts_100ns += 83_333;
 
             if self.is_async {
                 let eg = self.event_gen.as_ref()?.clone();
@@ -1871,5 +1882,35 @@ mod tests {
             }
         }
         assert!(ok_frames >= 2, "H.264 decode count too low: {ok_frames}");
+
+        // 3. Verify 120 FPS encode + decode with 8 ms frame spacing and monotonic 100ns sample times
+        let mut enc_120 = MfVideoEncoder::new(VideoCodecType::H264);
+        let mut dec_120 = MfVideoDecoder::new(VideoCodecType::H264);
+        assert!(
+            enc_120.configure(640, 360, 120, QualityPreset::Ultra),
+            "H.264 encoder must configure cleanly at 120 FPS"
+        );
+        enc_120.set_target_bitrate_bps(12_000_000);
+        let mut ok_120 = 0usize;
+        for i in 0..8u32 {
+            let mut frame = synthetic_bgra_frame(640, 360, 100 + i);
+            frame.timestamp_ms = (i as i64 + 1) * 8;
+            if let Some(pkt) = enc_120.encode(&frame, i == 0) {
+                let vf = VideoFrameMsg {
+                    frame_id: i as u64 + 1,
+                    timestamp_ms: frame.timestamp_ms,
+                    codec: VideoCodecType::H264,
+                    width: pkt.width as u16,
+                    height: pkt.height as u16,
+                    monitor_index: 0,
+                    is_key_frame: pkt.is_key_frame,
+                    payload: pkt.payload,
+                };
+                if dec_120.decode(&vf).is_some() {
+                    ok_120 += 1;
+                }
+            }
+        }
+        assert!(ok_120 >= 2, "120 FPS H.264 decode count too low: {ok_120}");
     }
 }

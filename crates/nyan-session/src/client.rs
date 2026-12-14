@@ -638,7 +638,7 @@ async fn run_client_session(
             decode_caps: dec,
             max_width: 3840,
             max_height: 2160,
-            max_fps: 60,
+            max_fps: 120,
             flags,
             reserved: 0,
         }
@@ -679,7 +679,7 @@ async fn run_client_session(
     ping_ui();
 
     // ---- Spawn Dedicated Video Decode Worker Thread ----
-    let (vid_tx, mut vid_rx) = mpsc::channel::<(VideoFrameMsg, bool)>(8);
+    let (vid_tx, mut vid_rx) = mpsc::channel::<(VideoFrameMsg, bool)>(12);
     let dec_latest = Arc::clone(&latest_frame);
     let dec_seq = Arc::clone(&frame_seq);
     let dec_tel = Arc::clone(&telemetry);
@@ -697,6 +697,7 @@ async fn run_client_session(
     let decode_thread = std::thread::Builder::new()
         .name("nyan-client-decode".to_string())
         .spawn(move || {
+            let _timer_guard = crate::HighResTimerGuard::new();
             let mut video_dec = MfVideoDecoder::new(VideoCodecType::H264);
             let mut tile_dec = TileDeltaDecoder::new();
 
@@ -843,7 +844,7 @@ async fn run_client_session(
                         last_received_frame_id,
                         last_frame_timestamp_ms,
                         recv_bitrate_bps: recv_bps,
-                        decoded_fps_x10: (fps * 10.0).round().clamp(0.0, 1200.0) as u16,
+                        decoded_fps_x10: (fps * 10.0).round().clamp(0.0, 2400.0) as u16,
                         rtt_ms: rtt_now,
                         decode_time_ms: avg_dec_ms,
                         flags,

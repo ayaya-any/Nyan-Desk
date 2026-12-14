@@ -4,7 +4,7 @@ use gpui_kit::component::TitleBar;
 use gpui_kit::{px, size, AppContext as _, Bounds, ClipboardItem, WindowBounds};
 use nyan_desktop::tray::{AppTray, TrayAction};
 use nyan_desktop::{apply_theme_preference, AppServices, MainWindow};
-use nyan_session::local_ipv4_addresses;
+use nyan_session::{local_ipv4_addresses, HighResTimerGuard};
 use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 
@@ -14,6 +14,9 @@ fn main() {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
+
+    // Request 1 ms Windows multimedia timer resolution so 120 FPS capture & 125 Hz GPUI polling are accurate
+    let _timer_guard = HighResTimerGuard::new();
 
     let services = AppServices::start_default();
     let initial_theme = services.settings.snapshot().theme;

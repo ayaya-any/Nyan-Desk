@@ -562,7 +562,7 @@ async fn run_host_client_session(
         decode_caps: host_decode_caps,
         max_width: 3840,
         max_height: 2160,
-        max_fps: 60,
+        max_fps: 120,
         flags: host_cap_flags,
         reserved: 0,
     };
@@ -660,6 +660,7 @@ async fn run_host_client_session(
     let capture_thread = std::thread::Builder::new()
         .name(format!("nyan-host-cap-{session_id}"))
         .spawn(move || {
+            let _timer_guard = crate::HighResTimerGuard::new();
             let mut capturer = ScreenCaptureManager::new(cap_mode);
             // Initialize DXGI early so its ID3D11Device can be shared with MfVideoEncoder (Stage 3)
             let _ = capturer.ensure_initialized();
@@ -845,16 +846,17 @@ async fn run_host_client_session(
                     info.network_grade = decision.network_grade;
                 }
 
-                let frame_interval_ms = (1000u64 / (decision.effective_fps.max(10) as u64)).max(15);
+                let frame_interval_us =
+                    (1_000_000u64 / (decision.effective_fps.max(10) as u64)).max(8_000);
 
                 // Pre-encode skip when media queue is saturated — preserves video DPB (NO keyframe storm!)
                 let must_key = cap_force_key.load(Ordering::Acquire);
                 if decision.should_skip_encode && !must_key {
-                    std::thread::sleep(Duration::from_millis(frame_interval_ms.min(20)));
+                    std::thread::sleep(Duration::from_micros(frame_interval_us.min(20_000)));
                     continue;
                 }
 
-                let cap_timeout = (frame_interval_ms / 2).clamp(4, 16) as u32;
+                let cap_timeout = ((frame_interval_us / 1000) / 2).clamp(2, 16) as u32;
 
                 // ---- Stage 3 True Zero-Copy GPU Path: DXGI VRAM Texture -> D3D11 VideoProcessor -> HW MFT ----
                 if zero_copy_gpu {
@@ -1099,11 +1101,23 @@ async fn run_host_client_session(
                     }
                 }
 
-                // Pace capture loop to effective_fps
+                // Pace capture loop precisely to effective_fps (supports true 90/120 FPS on Windows)
+                let target_dur = Duration::from_micros(frame_interval_us);
                 let elapsed = loop_start.elapsed();
-                let target_dur = Duration::from_millis(frame_interval_ms);
                 if elapsed < target_dur {
-                    std::thread::sleep(target_dur - elapsed);
+                    let remain = target_dur - elapsed;
+                    let high_fps_active = target_dur <= Duration::from_millis(12)
+                        && last_change_at.elapsed() < Duration::from_millis(500);
+                    if high_fps_active {
+                        if remain > Duration::from_millis(2) {
+                            std::thread::sleep(remain - Duration::from_micros(1_500));
+                        }
+                        while loop_start.elapsed() < target_dur {
+                            std::hint::spin_loop();
+                        }
+                    } else {
+                        std::thread::sleep(remain);
+                    }
                 }
             }
         })

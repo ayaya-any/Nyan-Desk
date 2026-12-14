@@ -1,8 +1,8 @@
 //! Dedicated Remote Desktop Control Window powered by GPUI Fast `DynamicTexture`.
 //!
 //! Features:
-//! - Zero-churn 60 FPS GPU rendering with partial dirty-rect uploads (`RemoteCanvasElement`).
-//! - Normalized mouse move (throttled ~70 Hz + coalesced by `PriorityFrameQueue`), clicks,
+//! - Zero-churn up to 120 FPS GPU rendering with partial dirty-rect uploads (`RemoteCanvasElement`).
+//! - Normalized mouse move (up to 125 Hz at high FPS + coalesced by `PriorityFrameQueue`), clicks,
 //!   vertical/horizontal scroll wheels, and hardware-scancode keyboard passthrough.
 //! - Collapsible top floating control bar (peer & live telemetry badge, monitor switcher,
 //!   fit/1:1 scale toggle, codec/quality/FPS dropdown menu, special keys menu, mute toggle,
@@ -65,6 +65,8 @@ actions!(
         Fps15,
         Fps30,
         Fps60,
+        Fps90,
+        Fps120,
         ForceKeyframe,
         SendCtrlAltDel,
         SendTaskManager,
@@ -146,7 +148,7 @@ impl RemoteSessionWindow {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
-        // Drive smooth 60 FPS frame & telemetry refreshes strictly outside `render()`
+        // Drive smooth up-to-120 FPS frame & telemetry refreshes strictly outside `render()`
         let poll_session = session.clone();
         let poll_dirty = Arc::clone(&dirty_flag);
         let poll_file_view = file_view.clone();
@@ -154,7 +156,7 @@ impl RemoteSessionWindow {
             let mut last_seq = 0u64;
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(16))
+                    .timer(Duration::from_millis(8))
                     .await;
                 let cur_seq = poll_session.frame_seq();
                 let was_dirty = poll_dirty.swap(false, Ordering::AcqRel);
@@ -272,8 +274,13 @@ impl RemoteSessionWindow {
         if self.telemetry.state != ClientConnectionState::Connected || self.show_file_panel {
             return;
         }
-        // Throttle pointer move stream to ~70 Hz (14ms) to preserve low-bandwidth responsiveness
-        if self.last_move_sent.elapsed() < Duration::from_millis(14) {
+        // Scale pointer move rate up to ~125 Hz at 90/120 FPS (70 Hz otherwise to save narrow-link bandwidth)
+        let min_move_interval = if self.telemetry.config.target_fps >= 90 {
+            Duration::from_millis(8)
+        } else {
+            Duration::from_millis(14)
+        };
+        if self.last_move_sent.elapsed() < min_move_interval {
             return;
         }
         let Some((nx, ny)) = self.canvas_state.lock().window_pos_to_norm(ev.position) else {
@@ -598,7 +605,17 @@ impl RemoteSessionWindow {
                                         cur_cfg.target_fps > 18 && cur_cfg.target_fps <= 45,
                                         Box::new(Fps30),
                                     )
-                                    .menu_with_check("60 FPS", cur_cfg.target_fps > 45, Box::new(Fps60))
+                                    .menu_with_check(
+                                        "60 FPS",
+                                        cur_cfg.target_fps > 45 && cur_cfg.target_fps <= 75,
+                                        Box::new(Fps60),
+                                    )
+                                    .menu_with_check(
+                                        "90 FPS",
+                                        cur_cfg.target_fps > 75 && cur_cfg.target_fps <= 105,
+                                        Box::new(Fps90),
+                                    )
+                                    .menu_with_check("120 FPS", cur_cfg.target_fps > 105, Box::new(Fps120))
                                     .separator()
                                     .menu("强制刷新关键帧", Box::new(ForceKeyframe))
                             }),
@@ -868,6 +885,12 @@ impl Render for RemoteSessionWindow {
             }))
             .on_action(cx.listener(|this, _: &Fps60, _, cx| {
                 this.update_session_cfg(|c| c.target_fps = 60, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Fps90, _, cx| {
+                this.update_session_cfg(|c| c.target_fps = 90, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Fps120, _, cx| {
+                this.update_session_cfg(|c| c.target_fps = 120, cx);
             }))
             .on_action(cx.listener(|this, _: &ForceKeyframe, _, _| {
                 this.session.request_keyframe();
