@@ -108,6 +108,12 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           cargo build --release --bin NyanDesk
+          mt.exe -nologo '-inputresource:target\release\NyanDesk.exe;#1' '-out:target\release\extracted.manifest'
+          $manifest = Get-Content target/release/extracted.manifest -Raw
+          if ($manifest -notmatch 'Microsoft\.Windows\.Common-Controls' -or $manifest -notmatch '6\.0\.0\.0') {
+            throw "NyanDesk.exe manifest is missing Microsoft.Windows.Common-Controls 6.0.0.0 (required for TaskDialogIndirect)"
+          }
+          Remove-Item target/release/extracted.manifest -Force
 
       - name: Package portable ZIP & SHA256SUMS
         shell: pwsh

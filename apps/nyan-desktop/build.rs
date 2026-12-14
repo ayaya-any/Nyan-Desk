@@ -6,6 +6,7 @@ fn main() {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("../../assets/nyandesk.ico");
         res.set_manifest_file("../../assets/app.manifest");
-        let _ = res.compile();
+        res.compile()
+            .expect("failed to compile Windows resource icon/manifest");
     }
 }
