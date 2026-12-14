@@ -516,7 +516,7 @@ impl RemoteSessionWindow {
                             .dropdown_menu(move |menu, _, _| {
                                 menu.label("视频编码")
                                     .menu_with_check(
-                                        "自动最优 (AV1 > H.265 > H.264)",
+                                        "自动最优 (≤60帧 AV1 / 高刷 H.265)",
                                         auto_codec,
                                         Box::new(CodecAuto),
                                     )

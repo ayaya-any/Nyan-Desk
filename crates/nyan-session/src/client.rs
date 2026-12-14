@@ -722,14 +722,18 @@ async fn run_client_session(
 
                 if let Some(frame) = decoded {
                     let next_seq = dec_seq.fetch_add(1, Ordering::AcqRel) + 1;
-                    {
+                    let recycled = {
                         let mut slot = dec_latest.lock();
                         slot.seq = next_seq;
                         slot.width = frame.width;
                         slot.height = frame.height;
-                        slot.bgra = frame.bgra;
+                        let old_bgra = std::mem::replace(&mut slot.bgra, frame.bgra);
                         slot.dirty_rects = frame.dirty_rects;
                         slot.full_frame = frame.full_frame;
+                        old_bgra
+                    };
+                    if !is_still_frame && vf.codec != VideoCodecType::TileDelta {
+                        video_dec.recycle_bgra_buf(recycled);
                     }
                     t_dec_frames.fetch_add(1, Ordering::Relaxed);
                     {

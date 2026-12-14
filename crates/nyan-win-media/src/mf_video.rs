@@ -6,7 +6,9 @@
 //! - Stage 3: True zero-copy D3D11 GPU pipeline (`IMFDXGIDeviceManager` + `D3D11VideoProcessorPipeline`
 //!   + `MFCreateDXGISurfaceBuffer`) and `CODECAPI_AVEncVideoGradualIntraRefresh` to eliminate IDR spikes.
 
-use crate::d3d11_pipeline::{D3D11VideoProcessorPipeline, GpuOutputPixelFormat};
+use crate::d3d11_pipeline::{
+    D3D11GpuDecodeReadback, D3D11VideoProcessorPipeline, GpuOutputPixelFormat,
+};
 use nyan_codec::{
     ayuv_to_bgra, bgra_to_ayuv, bgra_to_nv12, bgra_to_nv12_scaled, codec_bitrate_for_preset,
     nv12_to_bgra, video_payload_contains_keyframe, CapturedFrame, DecodedVideoFrame,
@@ -33,8 +35,8 @@ use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncVideoGradualIntraRefresh, CODECAPI_AVEncVideoLTRBufferControl,
     CODECAPI_AVEncVideoMaxQP, CODECAPI_AVLowLatencyMode, eAVEncCommonRateControlMode_CBR,
     eAVEncCommonRateControlMode_PeakConstrainedVBR, eAVEncH264VProfile_Main,
-    eAVEncH265VProfile_Main_420_8, ICodecAPI, IMFActivate, IMFMediaBuffer, IMFMediaEventGenerator,
-    IMFMediaType, IMFSample, IMFTransform, METransformHaveOutput, METransformNeedInput,
+    eAVEncH265VProfile_Main_420_8, ICodecAPI, IMFActivate, IMFDXGIBuffer, IMFMediaBuffer,
+    IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform, METransformHaveOutput, METransformNeedInput,
     MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFStartup, MFTEnumEx,
     MFVideoFormat_AV1, MFVideoFormat_AYUV, MFVideoFormat_H264, MFVideoFormat_HEVC,
     MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFT_CATEGORY_VIDEO_DECODER,
@@ -285,6 +287,23 @@ unsafe fn set_codec_u32(api: &ICodecAPI, key: *const GUID, val: u32) {
 unsafe fn set_codec_bool(api: &ICodecAPI, key: *const GUID, val: bool) {
     let var = VARIANT::from(val);
     let _ = api.SetValue(key, &var);
+}
+
+/// Low-latency event backoff for async hardware MFTs:
+/// yields/micro-spins briefly for the first ~1.5 ms so HW encode/decode wakes within ~50 us of GPU
+/// completion instead of paying Windows's 1.5–2 ms `sleep(1ms)` penalty on every single frame.
+#[inline]
+fn backoff_mft_poll(attempt: u32) {
+    if attempt < 24 {
+        for _ in 0..64 {
+            std::hint::spin_loop();
+        }
+        if attempt & 3 == 3 {
+            std::thread::yield_now();
+        }
+    } else {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 }
 
 /// Unified low-latency Windows Media Foundation encoder supporting H.264, H.265 (4:2:0 / 4:4:4),
@@ -955,8 +974,8 @@ impl MfVideoEncoder {
             if self.is_async {
                 let eg = self.event_gen.as_ref()?.clone();
 
-                let mut spin = 0;
-                while self.async_need_input == 0 && spin < 20 {
+                let mut spin = 0u32;
+                while self.async_need_input == 0 && spin < 44 {
                     match eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
                         Ok(ev) => {
                             let ev_type = ev.GetType().unwrap_or(0);
@@ -969,8 +988,8 @@ impl MfVideoEncoder {
                             }
                         }
                         Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
+                            backoff_mft_poll(spin);
                             spin += 1;
-                            std::thread::sleep(std::time::Duration::from_millis(1));
                         }
                         Err(_) => break,
                     }
@@ -994,8 +1013,8 @@ impl MfVideoEncoder {
                     });
                 }
 
-                let mut wait_ms = 0;
-                while produced.is_none() && wait_ms < 25 {
+                let mut wait_step = 0u32;
+                while produced.is_none() && wait_step < 48 {
                     match eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
                         Ok(ev) => {
                             let ev_type = ev.GetType().unwrap_or(0);
@@ -1009,8 +1028,8 @@ impl MfVideoEncoder {
                             }
                         }
                         Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
-                            wait_ms += 1;
-                            std::thread::sleep(std::time::Duration::from_millis(1));
+                            backoff_mft_poll(wait_step);
+                            wait_step += 1;
                         }
                         Err(_) => break,
                     }
@@ -1302,6 +1321,8 @@ pub struct MfVideoDecoder {
     codec: VideoCodecType,
     mft: Option<IMFTransform>,
     event_gen: Option<IMFMediaEventGenerator>,
+    d3d11_readback: Option<D3D11GpuDecodeReadback>,
+    hw_d3d11_active: bool,
     is_async: bool,
     async_need_input: u32,
     width: u32,
@@ -1323,6 +1344,8 @@ impl MfVideoDecoder {
             codec,
             mft: None,
             event_gen: None,
+            d3d11_readback: None,
+            hw_d3d11_active: false,
             is_async: false,
             async_need_input: 0,
             width: 0,
@@ -1335,6 +1358,18 @@ impl MfVideoDecoder {
             pts_100ns: 0,
             bgra_buf: Vec::new(),
         }
+    }
+
+    /// Returns a previously yielded BGRA buffer back to the decoder so steady-state 1080p/2K 120 FPS
+    /// decoding performs ZERO per-frame heap allocations and ZERO 8–15 MB clones.
+    pub fn recycle_bgra_buf(&mut self, buf: Vec<u8>) {
+        if buf.capacity() > self.bgra_buf.capacity() {
+            self.bgra_buf = buf;
+        }
+    }
+
+    pub fn is_hardware_d3d11(&self) -> bool {
+        self.hw_d3d11_active
     }
 
     fn init_decoder(&mut self, width: u32, height: u32) -> bool {
@@ -1410,17 +1445,37 @@ impl MfVideoDecoder {
 
     unsafe fn configure_decoder_mft(&mut self, mft: IMFTransform, width: u32, height: u32) -> bool {
         let mut is_async = false;
+        let mut d3d11_aware = false;
         if let Ok(attrs) = mft.GetAttributes() {
             if attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) != 0 {
                 let _ = attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1);
                 is_async = true;
             }
+            d3d11_aware = attrs.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) != 0;
             // Essential: eliminates multi-frame decoder buffering!
             let _ = attrs.SetUINT32(&CODECAPI_AVLowLatencyMode, 1);
         }
         if let Ok(api) = mft.cast::<ICodecAPI>() {
             set_codec_bool(&api, &CODECAPI_AVLowLatencyMode, true);
         }
+
+        // Bind IMFDXGIDeviceManager to enable true DXVA/D3D11 GPU hardware decoding + GPU NV12->BGRA
+        let mut d3d11_bound = false;
+        if d3d11_aware {
+            if self.d3d11_readback.is_none() {
+                self.d3d11_readback = D3D11GpuDecodeReadback::new().ok();
+            }
+            if let Some(rb) = &self.d3d11_readback {
+                let mgr_ptr = rb.dxgi_manager().as_raw() as usize;
+                if mft
+                    .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr_ptr)
+                    .is_ok()
+                {
+                    d3d11_bound = true;
+                }
+            }
+        }
+        self.hw_d3d11_active = d3d11_bound;
 
         let Ok(in_type) = MFCreateMediaType() else {
             return false;
@@ -1550,44 +1605,111 @@ impl MfVideoDecoder {
             match res {
                 Ok(()) => {
                     if let Some(s) = out_sample {
-                        if let Ok(buf) = s.ConvertToContiguousBuffer() {
-                            let mut ptr = std::ptr::null_mut();
-                            let mut cur_len = 0u32;
-                            if buf.Lock(&mut ptr, None, Some(&mut cur_len)).is_ok() {
-                                let w = self.width as usize;
-                                let h = self.height as usize;
-                                let stride = self.output_stride as usize;
-                                let plane_h = (self.plane_height as usize).max(h);
-                                let needed = if self.output_is_ayuv {
-                                    stride * h
-                                } else {
-                                    stride * (plane_h + h / 2)
-                                };
-                                if !ptr.is_null() && (cur_len as usize) >= needed {
-                                    let raw = std::slice::from_raw_parts(ptr, cur_len as usize);
-                                    self.bgra_buf.resize(w * h * 4, 0);
-                                    if self.output_is_ayuv {
-                                        ayuv_to_bgra(raw, stride, w, h, &mut self.bgra_buf, w * 4);
-                                    } else {
-                                        nv12_to_bgra(
-                                            raw,
-                                            stride,
-                                            plane_h,
-                                            w,
-                                            h,
-                                            &mut self.bgra_buf,
-                                            w * 4,
-                                        );
+                        if let Some(prev) = decoded.take() {
+                            self.recycle_bgra_buf(prev.bgra);
+                        }
+                        let mut produced_gpu = false;
+                        // Fast Path: DXVA/D3D11 GPU decoded surface -> GPU VideoProcessor NV12/AYUV->BGRA -> Staging readback
+                        if self.hw_d3d11_active {
+                            if let Ok(buf) = s.GetBufferByIndex(0) {
+                                if let Ok(dxgi_buf) = buf.cast::<IMFDXGIBuffer>() {
+                                    let mut raw_tex: *mut core::ffi::c_void = std::ptr::null_mut();
+                                    if dxgi_buf
+                                        .GetResource(&ID3D11Texture2D::IID, &mut raw_tex)
+                                        .is_ok()
+                                        && !raw_tex.is_null()
+                                    {
+                                        let tex = ID3D11Texture2D::from_raw(raw_tex);
+                                        let subres = dxgi_buf.GetSubresourceIndex().unwrap_or(0);
+                                        if let Some(rb) = self.d3d11_readback.as_mut() {
+                                            if rb
+                                                .convert_and_readback_bgra(
+                                                    &tex,
+                                                    subres,
+                                                    self.width,
+                                                    self.height,
+                                                    &mut self.bgra_buf,
+                                                )
+                                                .is_ok()
+                                            {
+                                                let bgra = std::mem::take(&mut self.bgra_buf);
+                                                decoded = Some(DecodedVideoFrame {
+                                                    width: self.width,
+                                                    height: self.height,
+                                                    bgra,
+                                                    dirty_rects: vec![PixelRect::new(
+                                                        0,
+                                                        0,
+                                                        self.width,
+                                                        self.height,
+                                                    )],
+                                                    full_frame: true,
+                                                });
+                                                produced_gpu = true;
+                                            }
+                                        }
                                     }
-                                    decoded = Some(DecodedVideoFrame {
-                                        width: self.width,
-                                        height: self.height,
-                                        bgra: self.bgra_buf.clone(),
-                                        dirty_rects: vec![PixelRect::new(0, 0, self.width, self.height)],
-                                        full_frame: true,
-                                    });
                                 }
-                                let _ = buf.Unlock();
+                            }
+                        }
+
+                        // Fallback Path: CPU linear buffer -> SSE2 NV12/AYUV->BGRA (zero-clone move)
+                        if !produced_gpu {
+                            if let Ok(buf) = s.ConvertToContiguousBuffer() {
+                                let mut ptr = std::ptr::null_mut();
+                                let mut cur_len = 0u32;
+                                if buf.Lock(&mut ptr, None, Some(&mut cur_len)).is_ok() {
+                                    let w = self.width as usize;
+                                    let h = self.height as usize;
+                                    let stride = self.output_stride as usize;
+                                    let plane_h = (self.plane_height as usize).max(h);
+                                    let needed = if self.output_is_ayuv {
+                                        stride * h
+                                    } else {
+                                        stride * (plane_h + h / 2)
+                                    };
+                                    if !ptr.is_null() && (cur_len as usize) >= needed {
+                                        let raw = std::slice::from_raw_parts(ptr, cur_len as usize);
+                                        let out_bytes = w * h * 4;
+                                        if self.bgra_buf.len() != out_bytes {
+                                            self.bgra_buf.resize(out_bytes, 0);
+                                        }
+                                        if self.output_is_ayuv {
+                                            ayuv_to_bgra(
+                                                raw,
+                                                stride,
+                                                w,
+                                                h,
+                                                &mut self.bgra_buf,
+                                                w * 4,
+                                            );
+                                        } else {
+                                            nv12_to_bgra(
+                                                raw,
+                                                stride,
+                                                plane_h,
+                                                w,
+                                                h,
+                                                &mut self.bgra_buf,
+                                                w * 4,
+                                            );
+                                        }
+                                        let bgra = std::mem::take(&mut self.bgra_buf);
+                                        decoded = Some(DecodedVideoFrame {
+                                            width: self.width,
+                                            height: self.height,
+                                            bgra,
+                                            dirty_rects: vec![PixelRect::new(
+                                                0,
+                                                0,
+                                                self.width,
+                                                self.height,
+                                            )],
+                                            full_frame: true,
+                                        });
+                                    }
+                                    let _ = buf.Unlock();
+                                }
                             }
                         }
                     }
@@ -1655,8 +1777,8 @@ impl VideoDecoder for MfVideoDecoder {
                 let eg = self.event_gen.as_ref()?.clone();
                 let mut produced: Option<DecodedVideoFrame> = None;
 
-                let mut spin = 0;
-                while self.async_need_input == 0 && spin < 20 {
+                let mut spin = 0u32;
+                while self.async_need_input == 0 && spin < 44 {
                     match eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
                         Ok(ev) => {
                             let ev_type = ev.GetType().unwrap_or(0);
@@ -1667,8 +1789,8 @@ impl VideoDecoder for MfVideoDecoder {
                             }
                         }
                         Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
+                            backoff_mft_poll(spin);
                             spin += 1;
-                            std::thread::sleep(std::time::Duration::from_millis(1));
                         }
                         Err(_) => break,
                     }
@@ -1678,8 +1800,8 @@ impl VideoDecoder for MfVideoDecoder {
                     self.async_need_input -= 1;
                 }
 
-                let mut wait_ms = 0;
-                while produced.is_none() && wait_ms < 25 {
+                let mut wait_step = 0u32;
+                while produced.is_none() && wait_step < 48 {
                     match eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
                         Ok(ev) => {
                             let ev_type = ev.GetType().unwrap_or(0);
@@ -1693,8 +1815,8 @@ impl VideoDecoder for MfVideoDecoder {
                             }
                         }
                         Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
-                            wait_ms += 1;
-                            std::thread::sleep(std::time::Duration::from_millis(1));
+                            backoff_mft_poll(wait_step);
+                            wait_step += 1;
                         }
                         Err(_) => break,
                     }

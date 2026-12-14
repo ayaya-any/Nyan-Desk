@@ -26,7 +26,7 @@ use nyan_wire::{
     deserialize_client_hello, deserialize_codec_capabilities, deserialize_key_event,
     deserialize_mouse_event, deserialize_network_feedback, deserialize_ping_payload,
     deserialize_session_config, deserialize_special_action, deserialize_switch_monitor,
-    negotiate_video_codec, serialize_audio_frame, serialize_auth_result,
+    negotiate_video_codec_for_fps, serialize_audio_frame, serialize_auth_result,
     serialize_codec_capabilities, serialize_monitor_list, serialize_ping_payload,
     serialize_server_hello, serialize_video_frame, AudioCodecType, AudioFrameMsg, AuthResultMsg,
     CodecCapabilitiesMsg, DynamicQualityMode, MonitorInfo, MsgType, QualityPreset, ServerHelloMsg,
@@ -700,11 +700,12 @@ async fn run_host_client_session(
                     let peer_caps_opt = *cap_peer_caps.read();
                     cur_codec = if let Some(pc) = peer_caps_opt {
                         let auto_sel = (pc.flags & CODEC_CAP_FLAG_AUTO_SELECT) != 0;
-                        negotiate_video_codec(
+                        negotiate_video_codec_for_fps(
                             host_encode_caps,
                             pc.decode_caps,
                             cfg_snap.preferred_codec,
                             auto_sel,
+                            cfg_snap.target_fps,
                         )
                     } else if cfg_snap.preferred_codec == VideoCodecType::TileDelta {
                         VideoCodecType::TileDelta
