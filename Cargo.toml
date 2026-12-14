@@ -1,0 +1,54 @@
+[workspace]
+resolver = "2"
+members = [
+    "apps/nyan-desktop",
+    "crates/nyan-win-capture",
+    "crates/nyan-win-media",
+    "crates/nyan-win-input",
+    "crates/nyan-session",
+]
+default-members = ["apps/nyan-desktop"]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+authors = ["Nyan-Desk Contributors"]
+
+[workspace.dependencies]
+# Shared cross-platform Nyan-Desk-Core crates
+nyan-wire = { path = "../Nyan-Desk-Core/crates/nyan-wire" }
+nyan-crypto = { path = "../Nyan-Desk-Core/crates/nyan-crypto" }
+nyan-codec = { path = "../Nyan-Desk-Core/crates/nyan-codec" }
+nyan-transport = { path = "../Nyan-Desk-Core/crates/nyan-transport" }
+
+# Internal Windows desktop crates
+nyan-win-capture = { path = "crates/nyan-win-capture" }
+nyan-win-media = { path = "crates/nyan-win-media" }
+nyan-win-input = { path = "crates/nyan-win-input" }
+nyan-session = { path = "crates/nyan-session" }
+
+# UI & Platform
+gpui-kit = { version = "0.13.0", default-features = false, features = ["gpui-fast", "component", "assets"] }
+windows = "0.62"
+tray-icon = "0.28"
+muda = "0.22"
+
+# Runtime, Networking & Utilities
+anyhow = "1.0"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "6.0"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+parking_lot = "0.12"
+rand = "0.9"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+socket2 = "0.6"
+thiserror = "2.0"
+tokio = { version = "1.40", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+winresource = "0.1"

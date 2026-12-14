@@ -1,0 +1,36 @@
+[package]
+name = "nyan-session"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Session orchestration: AppSettings, LAN discovery, RendezvousClient (TLS/STUN/P2P/Relay), RemoteHostServer, and RemoteClientSession"
+
+[dependencies]
+nyan-wire.workspace = true
+nyan-crypto.workspace = true
+nyan-codec.workspace = true
+nyan-transport.workspace = true
+nyan-win-capture.workspace = true
+nyan-win-media.workspace = true
+nyan-win-input.workspace = true
+
+base64.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+socket2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+] }

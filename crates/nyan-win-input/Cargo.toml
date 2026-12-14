@@ -1,0 +1,19 @@
+[package]
+name = "nyan-win-input"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Windows SendInput mouse/keyboard injection, special desktop actions, and Win32 Clipboard bridge"
+
+[dependencies]
+nyan-wire.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Shutdown",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }

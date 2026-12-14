@@ -1,0 +1,823 @@
+//! Dedicated Remote Desktop Control Window powered by GPUI Fast `DynamicTexture`.
+//!
+//! Features:
+//! - Zero-churn 60 FPS GPU rendering with partial dirty-rect uploads (`RemoteCanvasElement`).
+//! - Normalized mouse move (throttled ~70 Hz + coalesced by `PriorityFrameQueue`), clicks,
+//!   vertical/horizontal scroll wheels, and hardware-scancode keyboard passthrough.
+//! - Collapsible top floating control bar (peer & live telemetry badge, monitor switcher,
+//!   fit/1:1 scale toggle, codec/quality/FPS dropdown menu, special keys menu, mute toggle,
+//!   file transfer sheet, PNG screenshot capture, fullscreen toggle `F11`/`Ctrl+Alt+F`, disconnect).
+
+use crate::file_transfer_view::FileTransferView;
+use crate::key_map::keystroke_to_wire;
+use crate::remote_canvas::{RemoteCanvasElement, RemoteCanvasState};
+use crate::runtime::AppServices;
+use chrono::Local;
+use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::base::StyledExt as _;
+use gpui_kit::component::{
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    menu::DropdownMenu as _,
+    notification::NotificationType,
+    tag::Tag,
+    v_flex, ActiveTheme as _, Icon, Sizable as _, TitleBar, WindowExt as _,
+};
+use gpui_kit::{
+    actions, div, prelude::FluentBuilder as _, App, AppContext as _, Context, Entity, FocusHandle,
+    Focusable, InteractiveElement as _, IntoElement, KeyDownEvent, KeyUpEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Render, ScrollDelta,
+    ScrollEvent, SharedString, Styled as _, Task, Window, WindowBounds,
+    Bounds, size, px,
+};
+use nyan_session::{
+    ClientConnectionState, ClientTelemetrySnapshot, ConnectionTarget, RemoteClientSession,
+};
+use nyan_wire::{
+    MouseAction, MouseEventMsg, QualityPreset, SessionConfigMsg, SpecialKeyAction, VideoCodecType,
+};
+use parking_lot::Mutex;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+actions!(
+    remote_session,
+    [
+        CodecH264,
+        CodecTileDelta,
+        QualitySmooth,
+        QualityBalanced,
+        QualityHigh,
+        QualityUltra,
+        Fps15,
+        Fps30,
+        Fps60,
+        ForceKeyframe,
+        SendCtrlAltDel,
+        SendTaskManager,
+        SendLockWorkstation,
+        SendShowDesktop,
+        SendAltTab,
+        SwitchMon0,
+        SwitchMon1,
+        SwitchMon2,
+        SwitchMon3,
+    ]
+);
+
+pub struct RemoteSessionWindow {
+    session: RemoteClientSession,
+    telemetry: ClientTelemetrySnapshot,
+    canvas_state: Arc<Mutex<RemoteCanvasState>>,
+    focus_handle: FocusHandle,
+    fit_to_window: bool,
+    toolbar_collapsed: bool,
+    show_file_panel: bool,
+    file_view: Entity<FileTransferView>,
+    last_move_sent: Instant,
+    _poll_task: Task<()>,
+}
+
+impl RemoteSessionWindow {
+    pub fn open(
+        target: ConnectionTarget,
+        password: String,
+        initial_config: SessionConfigMsg,
+        cx: &mut App,
+    ) {
+        let mut opts = TitleBar::window_options();
+        opts.window_bounds = Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(1280.), px(780.)),
+            cx,
+        )));
+
+        gpui_kit::open_window(opts, cx, move |window, cx| {
+            cx.new(|cx| RemoteSessionWindow::new(target, password, initial_config, window, cx))
+        })
+        .detach();
+    }
+
+    pub fn new(
+        target: ConnectionTarget,
+        password: String,
+        initial_config: SessionConfigMsg,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let services = cx.global::<AppServices>();
+        let settings = services.settings.clone();
+        let rendezvous = Some(services.rendezvous.clone());
+        let rt = Arc::clone(&services.runtime);
+
+        let dirty_flag = Arc::new(AtomicBool::new(true));
+        let dirty_cb_flag = Arc::clone(&dirty_flag);
+        let notify_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            dirty_cb_flag.store(true, Ordering::Release);
+        });
+
+        let session = {
+            let _guard = rt.enter();
+            RemoteClientSession::connect(
+                target,
+                password,
+                initial_config,
+                settings,
+                rendezvous,
+                Some(notify_cb),
+            )
+        };
+
+        let telemetry = session.telemetry();
+        let file_view = cx.new(|cx| FileTransferView::new(session.clone(), window, cx));
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
+
+        // Drive smooth 60 FPS frame & telemetry refreshes strictly outside `render()`
+        let poll_session = session.clone();
+        let poll_dirty = Arc::clone(&dirty_flag);
+        let poll_file_view = file_view.clone();
+        let poll_task = cx.spawn_in(window, async move |this, cx| {
+            let mut last_seq = 0u64;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let cur_seq = poll_session.frame_seq();
+                let was_dirty = poll_dirty.swap(false, Ordering::AcqRel);
+                if cur_seq != last_seq || was_dirty {
+                    last_seq = cur_seq;
+                    let res = this.update_in(cx, |view, window, cx| {
+                        view.telemetry = view.session.telemetry();
+                        poll_file_view.update(cx, |fv, cx| {
+                            fv.drain_session_events(window, cx);
+                        });
+                        cx.notify();
+                    });
+                    if res.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        Self {
+            session,
+            telemetry,
+            canvas_state: Arc::new(Mutex::new(RemoteCanvasState::default())),
+            focus_handle,
+            fit_to_window: true,
+            toolbar_collapsed: false,
+            show_file_panel: false,
+            file_view,
+            last_move_sent: Instant::now() - Duration::from_secs(1),
+            _poll_task: poll_task,
+        }
+    }
+
+    fn update_session_cfg<F: FnOnce(&mut SessionConfigMsg)>(&mut self, f: F, cx: &mut Context<Self>) {
+        let mut cfg = self.telemetry.config;
+        f(&mut cfg);
+        self.telemetry.config = cfg;
+        self.session.update_config(cfg);
+        cx.notify();
+    }
+
+    fn save_screenshot(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let maybe_frame = self.session.with_latest_frame(|f| {
+            if f.width > 0 && f.height > 0 && f.bgra.len() >= (f.width * f.height * 4) as usize {
+                Some((f.width, f.height, f.bgra.clone()))
+            } else {
+                None
+            }
+        });
+
+        let Some((w, h, bgra)) = maybe_frame else {
+            window.push_notification((NotificationType::Warning, "尚未收到可保存的远端画面"), cx);
+            return;
+        };
+
+        // Convert BGRA -> RGBA for PNG output
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for (src, dst) in bgra.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = 255;
+        }
+
+        let dir = dirs::desktop_dir().unwrap_or_else(|| PathBuf::from("."));
+        let stamp = Local::now().format("%Y%m%d_%H%M%S");
+        let path = dir.join(format!("NyanDesk_Shot_{stamp}.png"));
+        match image::save_buffer(&path, &rgba, w, h, image::ColorType::Rgba8) {
+            Ok(()) => {
+                window.push_notification(
+                    (
+                        NotificationType::Success,
+                        SharedString::from(format!("已保存截图到 {}", path.display())),
+                    ),
+                    cx,
+                );
+            }
+            Err(e) => {
+                window.push_notification(
+                    (
+                        NotificationType::Error,
+                        SharedString::from(format!("保存截图失败: {e}")),
+                    ),
+                    cx,
+                );
+            }
+        }
+    }
+
+    fn handle_mouse_move(&mut self, ev: &MouseMoveEvent) {
+        if self.telemetry.state != ClientConnectionState::Connected || self.show_file_panel {
+            return;
+        }
+        // Throttle pointer move stream to ~70 Hz (14ms) to preserve low-bandwidth responsiveness
+        if self.last_move_sent.elapsed() < Duration::from_millis(14) {
+            return;
+        }
+        let Some((nx, ny)) = self.canvas_state.lock().window_pos_to_norm(ev.position) else {
+            return;
+        };
+        self.last_move_sent = Instant::now();
+        self.session.send_mouse(MouseEventMsg {
+            action: MouseAction::Move,
+            norm_x: nx,
+            norm_y: ny,
+            wheel_delta: 0,
+        });
+    }
+
+    fn handle_mouse_button(
+        &mut self,
+        button: MouseButton,
+        pos: gpui_kit::Point<gpui_kit::Pixels>,
+        is_down: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.telemetry.state != ClientConnectionState::Connected || self.show_file_panel {
+            return;
+        }
+        if is_down {
+            self.focus_handle.focus(window, cx);
+        }
+        let Some((nx, ny)) = self.canvas_state.lock().window_pos_to_norm(pos) else {
+            return;
+        };
+        let action = match (button, is_down) {
+            (MouseButton::Left, true) => MouseAction::LeftDown,
+            (MouseButton::Left, false) => MouseAction::LeftUp,
+            (MouseButton::Right, true) => MouseAction::RightDown,
+            (MouseButton::Right, false) => MouseAction::RightUp,
+            (MouseButton::Middle, true) => MouseAction::MiddleDown,
+            (MouseButton::Middle, false) => MouseAction::MiddleUp,
+            (MouseButton::Navigate(gpui_kit::NavigationDirection::Back), true) => {
+                MouseAction::X1Down
+            }
+            (MouseButton::Navigate(gpui_kit::NavigationDirection::Back), false) => {
+                MouseAction::X1Up
+            }
+            (MouseButton::Navigate(gpui_kit::NavigationDirection::Forward), true) => {
+                MouseAction::X2Down
+            }
+            (MouseButton::Navigate(gpui_kit::NavigationDirection::Forward), false) => {
+                MouseAction::X2Up
+            }
+        };
+        self.session.send_mouse(MouseEventMsg {
+            action,
+            norm_x: nx,
+            norm_y: ny,
+            wheel_delta: 0,
+        });
+    }
+
+    fn handle_scroll(&mut self, ev: &ScrollEvent) {
+        if self.telemetry.state != ClientConnectionState::Connected || self.show_file_panel {
+            return;
+        }
+        let Some((nx, ny)) = self.canvas_state.lock().window_pos_to_norm(ev.position) else {
+            return;
+        };
+        let (dx, dy) = match ev.delta {
+            ScrollDelta::Lines(p) => (p.x * 120.0, p.y * 120.0),
+            ScrollDelta::Pixels(p) => (f32::from(p.x) * 3.0, f32::from(p.y) * 3.0),
+        };
+        if dy.abs() > 0.5 {
+            self.session.send_mouse(MouseEventMsg {
+                action: MouseAction::WheelVertical,
+                norm_x: nx,
+                norm_y: ny,
+                wheel_delta: dy.round() as i32,
+            });
+        }
+        if dx.abs() > 0.5 {
+            self.session.send_mouse(MouseEventMsg {
+                action: MouseAction::WheelHorizontal,
+                norm_x: nx,
+                norm_y: ny,
+                wheel_delta: dx.round() as i32,
+            });
+        }
+    }
+
+    fn handle_key_event(
+        &mut self,
+        keystroke: &gpui_kit::Keystroke,
+        is_down: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Local hotkey: F11 or Ctrl+Alt+F toggles fullscreen
+        if is_down
+            && (keystroke.key.eq_ignore_ascii_case("f11")
+                || (keystroke.modifiers.control
+                    && keystroke.modifiers.alt
+                    && keystroke.key.eq_ignore_ascii_case("f")))
+        {
+            window.toggle_fullscreen();
+            return;
+        }
+        if self.telemetry.state != ClientConnectionState::Connected || self.show_file_panel {
+            return;
+        }
+        if let Some(msg) = keystroke_to_wire(keystroke, is_down) {
+            self.session.send_key(msg);
+            cx.stop_propagation();
+        }
+    }
+
+    fn render_control_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tel = &self.telemetry;
+        let peer_title = if tel.peer_name.is_empty() {
+            "远程桌面会话".to_string()
+        } else {
+            tel.peer_name.clone()
+        };
+        let metrics_label = format!(
+            "{} · {} · {:.0} FPS · {} ms · {:.2} Mbps · {}×{}",
+            tel.transport_label,
+            tel.active_codec.label(),
+            tel.fps,
+            tel.rtt_ms,
+            tel.recv_mbps,
+            tel.frame_width,
+            tel.frame_height
+        );
+
+        let cur_cfg = tel.config;
+        let monitors = tel.monitors.clone();
+        let active_mon = tel.active_monitor;
+        let is_muted = tel.muted;
+
+        h_flex()
+            .w_full()
+            .px_3()
+            .py_2()
+            .gap_2()
+            .bg(cx.theme().secondary)
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .justify_between()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .min_w_0()
+                    .child(Icon::new(LucideIcon::Monitor).small())
+                    .child(div().text_sm().font_semibold().truncate().child(peer_title))
+                    .child(
+                        Tag::secondary()
+                            .small()
+                            .child(metrics_label),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    // Monitor selector dropdown when host has multiple monitors
+                    .when(monitors.len() > 1, |el| {
+                        el.child(
+                            Button::new("rs-monitor-btn")
+                                .ghost()
+                                .small()
+                                .icon(Icon::new(LucideIcon::Monitor))
+                                .label(format!("屏幕 {}", active_mon + 1))
+                                .dropdown_menu(move |mut menu, _, _| {
+                                    for (i, m) in monitors.iter().enumerate().take(4) {
+                                        let label = format!("{} ({}×{})", m.name, m.width, m.height);
+                                        let checked = m.index == active_mon;
+                                        let act: Box<dyn gpui_kit::Action> = match i {
+                                            0 => Box::new(SwitchMon0),
+                                            1 => Box::new(SwitchMon1),
+                                            2 => Box::new(SwitchMon2),
+                                            _ => Box::new(SwitchMon3),
+                                        };
+                                        menu = menu.menu_with_check(label, checked, act);
+                                    }
+                                    menu
+                                }),
+                        )
+                    })
+                    // Fit vs 1:1 scale toggle
+                    .child(
+                        Button::new("rs-scale-toggle")
+                            .ghost()
+                            .small()
+                            .label(if self.fit_to_window { "适应窗口" } else { "1:1 原尺寸" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.fit_to_window = !this.fit_to_window;
+                                cx.notify();
+                            })),
+                    )
+                    // Video quality / codec / FPS menu
+                    .child(
+                        Button::new("rs-quality-menu")
+                            .ghost()
+                            .small()
+                            .icon(Icon::new(LucideIcon::SlidersHorizontal))
+                            .label("画质与编码")
+                            .dropdown_menu(move |menu, _, _| {
+                                menu.label("视频编码")
+                                    .menu_with_check(
+                                        "H.264 硬件低延迟流",
+                                        cur_cfg.preferred_codec == VideoCodecType::H264,
+                                        Box::new(CodecH264),
+                                    )
+                                    .menu_with_check(
+                                        "Tile-Delta 清晰模式",
+                                        cur_cfg.preferred_codec == VideoCodecType::TileDelta,
+                                        Box::new(CodecTileDelta),
+                                    )
+                                    .separator()
+                                    .label("画质档位")
+                                    .menu_with_check(
+                                        "流畅（低带宽优先）",
+                                        cur_cfg.quality == QualityPreset::Smooth,
+                                        Box::new(QualitySmooth),
+                                    )
+                                    .menu_with_check(
+                                        "均衡",
+                                        cur_cfg.quality == QualityPreset::Balanced,
+                                        Box::new(QualityBalanced),
+                                    )
+                                    .menu_with_check(
+                                        "高清",
+                                        cur_cfg.quality == QualityPreset::High,
+                                        Box::new(QualityHigh),
+                                    )
+                                    .menu_with_check(
+                                        "原画",
+                                        cur_cfg.quality == QualityPreset::Ultra,
+                                        Box::new(QualityUltra),
+                                    )
+                                    .separator()
+                                    .label("目标帧率")
+                                    .menu_with_check("15 FPS", cur_cfg.target_fps <= 18, Box::new(Fps15))
+                                    .menu_with_check(
+                                        "30 FPS",
+                                        cur_cfg.target_fps > 18 && cur_cfg.target_fps <= 45,
+                                        Box::new(Fps30),
+                                    )
+                                    .menu_with_check("60 FPS", cur_cfg.target_fps > 45, Box::new(Fps60))
+                                    .separator()
+                                    .menu("强制刷新关键帧", Box::new(ForceKeyframe))
+                            }),
+                    )
+                    // Special keys menu
+                    .child(
+                        Button::new("rs-keys-menu")
+                            .ghost()
+                            .small()
+                            .icon(Icon::new(LucideIcon::Keyboard))
+                            .label("组合键")
+                            .dropdown_menu(|menu, _, _| {
+                                menu.menu("发送 Ctrl + Alt + Del", Box::new(SendCtrlAltDel))
+                                    .menu("打开任务管理器 (Ctrl+Shift+Esc)", Box::new(SendTaskManager))
+                                    .menu("锁定远端计算机", Box::new(SendLockWorkstation))
+                                    .menu("显示桌面 (Win+D)", Box::new(SendShowDesktop))
+                                    .menu("切换窗口 (Alt+Tab)", Box::new(SendAltTab))
+                            }),
+                    )
+                    // Mute toggle
+                    .child(
+                        Button::new("rs-mute-btn")
+                            .ghost()
+                            .small()
+                            .icon(Icon::new(if is_muted {
+                                LucideIcon::VolumeX
+                            } else {
+                                LucideIcon::Volume2
+                            }))
+                            .tooltip(if is_muted { "取消静音" } else { "静音远端音频" })
+                            .on_click(cx.listener(move |this, _, _, _| {
+                                this.session.set_muted(!is_muted);
+                            })),
+                    )
+                    // File transfer toggle
+                    .child(
+                        Button::new("rs-file-btn")
+                            .ghost()
+                            .small()
+                            .icon(Icon::new(LucideIcon::FolderOpen))
+                            .label("文件")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_file_panel = !this.show_file_panel;
+                                cx.notify();
+                            })),
+                    )
+                    // Screenshot button
+                    .child(
+                        Button::new("rs-shot-btn")
+                            .ghost()
+                            .small()
+                            .icon(Icon::new(LucideIcon::Camera))
+                            .tooltip("保存当前画面 PNG 截图到桌面")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.save_screenshot(window, cx);
+                            })),
+                    )
+                    // Fullscreen toggle
+                    .child(
+                        Button::new("rs-fullscreen-btn")
+                            .ghost()
+                            .small()
+                            .icon(Icon::new(LucideIcon::Maximize2))
+                            .tooltip("全屏切换 (F11 / Ctrl+Alt+F)")
+                            .on_click(|_, window, _| {
+                                window.toggle_fullscreen();
+                            }),
+                    )
+                    // Collapse toolbar button
+                    .child(
+                        Button::new("rs-collapse-bar")
+                            .ghost()
+                            .small()
+                            .icon(Icon::new(LucideIcon::PinOff))
+                            .tooltip("收起控制栏")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toolbar_collapsed = true;
+                                cx.notify();
+                            })),
+                    )
+                    // Disconnect
+                    .child(
+                        Button::new("rs-disconnect-btn")
+                            .danger()
+                            .small()
+                            .icon(Icon::new(LucideIcon::Power))
+                            .label("断开")
+                            .on_click(cx.listener(|this, _, window, _| {
+                                this.session.disconnect();
+                                window.remove_window();
+                            })),
+                    ),
+            )
+    }
+}
+
+impl Focusable for RemoteSessionWindow {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Drop for RemoteSessionWindow {
+    fn drop(&mut self) {
+        self.session.disconnect();
+        self.canvas_state.lock().release_texture();
+    }
+}
+
+impl Render for RemoteSessionWindow {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_connected = self.telemetry.state == ClientConnectionState::Connected;
+        let peer_label = if self.telemetry.peer_name.is_empty() {
+            "Nyan-Desk 远程会话".to_string()
+        } else {
+            format!("Nyan-Desk · {}", self.telemetry.peer_name)
+        };
+
+        v_flex()
+            .id("remote-session-root")
+            .size_full()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &CodecH264, _, cx| {
+                this.update_session_cfg(|c| c.preferred_codec = VideoCodecType::H264, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CodecTileDelta, _, cx| {
+                this.update_session_cfg(|c| c.preferred_codec = VideoCodecType::TileDelta, cx);
+            }))
+            .on_action(cx.listener(|this, _: &QualitySmooth, _, cx| {
+                this.update_session_cfg(|c| c.quality = QualityPreset::Smooth, cx);
+            }))
+            .on_action(cx.listener(|this, _: &QualityBalanced, _, cx| {
+                this.update_session_cfg(|c| c.quality = QualityPreset::Balanced, cx);
+            }))
+            .on_action(cx.listener(|this, _: &QualityHigh, _, cx| {
+                this.update_session_cfg(|c| c.quality = QualityPreset::High, cx);
+            }))
+            .on_action(cx.listener(|this, _: &QualityUltra, _, cx| {
+                this.update_session_cfg(|c| c.quality = QualityPreset::Ultra, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Fps15, _, cx| {
+                this.update_session_cfg(|c| c.target_fps = 15, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Fps30, _, cx| {
+                this.update_session_cfg(|c| c.target_fps = 30, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Fps60, _, cx| {
+                this.update_session_cfg(|c| c.target_fps = 60, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ForceKeyframe, _, _| {
+                this.session.request_keyframe();
+            }))
+            .on_action(cx.listener(|this, _: &SendCtrlAltDel, _, _| {
+                this.session.send_special_action(SpecialKeyAction::CtrlAltDel);
+            }))
+            .on_action(cx.listener(|this, _: &SendTaskManager, _, _| {
+                this.session.send_special_action(SpecialKeyAction::TaskManager);
+            }))
+            .on_action(cx.listener(|this, _: &SendLockWorkstation, _, _| {
+                this.session.send_special_action(SpecialKeyAction::LockWorkstation);
+            }))
+            .on_action(cx.listener(|this, _: &SendShowDesktop, _, _| {
+                this.session.send_special_action(SpecialKeyAction::ShowDesktop);
+            }))
+            .on_action(cx.listener(|this, _: &SendAltTab, _, _| {
+                this.session.send_special_action(SpecialKeyAction::AltTab);
+            }))
+            .on_action(cx.listener(|this, _: &SwitchMon0, _, _| {
+                this.session.switch_monitor(0);
+            }))
+            .on_action(cx.listener(|this, _: &SwitchMon1, _, _| {
+                this.session.switch_monitor(1);
+            }))
+            .on_action(cx.listener(|this, _: &SwitchMon2, _, _| {
+                this.session.switch_monitor(2);
+            }))
+            .on_action(cx.listener(|this, _: &SwitchMon3, _, _| {
+                this.session.switch_monitor(3);
+            }))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                this.handle_key_event(&ev.keystroke, true, window, cx);
+            }))
+            .on_key_up(cx.listener(|this, ev: &KeyUpEvent, window, cx| {
+                this.handle_key_event(&ev.keystroke, false, window, cx);
+            }))
+            // Custom Window TitleBar
+            .child(
+                TitleBar::new().child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(div().text_xs().font_medium().child(peer_label)),
+                ),
+            )
+            // Collapsible control bar
+            .when(!self.toolbar_collapsed, |el| {
+                el.child(self.render_control_bar(cx))
+            })
+            .when(self.toolbar_collapsed, |el| {
+                el.child(
+                    h_flex()
+                        .w_full()
+                        .justify_center()
+                        .py_1()
+                        .bg(cx.theme().secondary)
+                        .border_b_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            Button::new("rs-expand-bar")
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(LucideIcon::Pin))
+                                .label("展开远程控制栏")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toolbar_collapsed = false;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            // Main Viewport: GPU DynamicTexture Video Surface OR File Transfer Overlay OR Status Banner
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .bg(cx.theme().muted)
+                    .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, _| {
+                        this.handle_mouse_move(ev);
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                            this.handle_mouse_button(MouseButton::Left, ev.position, true, window, cx);
+                        }),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                            this.handle_mouse_button(MouseButton::Left, ev.position, false, window, cx);
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                            this.handle_mouse_button(MouseButton::Right, ev.position, true, window, cx);
+                        }),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Right,
+                        cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                            this.handle_mouse_button(MouseButton::Right, ev.position, false, window, cx);
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                            this.handle_mouse_button(MouseButton::Middle, ev.position, true, window, cx);
+                        }),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Middle,
+                        cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                            this.handle_mouse_button(MouseButton::Middle, ev.position, false, window, cx);
+                        }),
+                    )
+                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, _| {
+                        this.handle_scroll(ev);
+                    }))
+                    .when(is_connected && !self.show_file_panel, |el| {
+                        el.child(RemoteCanvasElement::new(
+                            self.session.clone(),
+                            Arc::clone(&self.canvas_state),
+                            self.fit_to_window,
+                        ))
+                    })
+                    .when(self.show_file_panel, |el| {
+                        el.child(self.file_view.clone())
+                    })
+                    .when(!is_connected, |el| {
+                        let (title, detail, is_err) = match &self.telemetry.state {
+                            ClientConnectionState::Connecting(s) => ("正在建立安全连接", s.clone(), false),
+                            ClientConnectionState::Authenticating => (
+                                "正在进行端到端加密认证",
+                                "ECDH-P256 密钥交换 · ECDSA-P256 主机指纹校验中...".to_string(),
+                                false,
+                            ),
+                            ClientConnectionState::Disconnected(reason) => {
+                                ("会话已断开", reason.clone(), true)
+                            }
+                            ClientConnectionState::Connected => ("已连接", String::new(), false),
+                        };
+                        el.child(
+                            v_flex()
+                                .size_full()
+                                .items_center()
+                                .justify_center()
+                                .gap_3()
+                                .p_6()
+                                .child(
+                                    v_flex()
+                                        .w_96()
+                                        .p_5()
+                                        .gap_3()
+                                        .bg(cx.theme().background)
+                                        .border_1()
+                                        .border_color(cx.theme().border)
+                                        .rounded(cx.theme().radius_lg)
+                                        .child(div().text_base().font_semibold().child(title))
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(detail),
+                                        )
+                                        .when(is_err, |card| {
+                                            card.child(
+                                                h_flex().justify_end().gap_2().child(
+                                                    Button::new("rs-close-disconnected")
+                                                        .primary()
+                                                        .label("关闭窗口")
+                                                        .on_click(|_, window, _| {
+                                                            window.remove_window();
+                                                        }),
+                                                ),
+                                            )
+                                        }),
+                                ),
+                        )
+                    }),
+            )
+    }
+}

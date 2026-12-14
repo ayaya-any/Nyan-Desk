@@ -1,0 +1,1013 @@
+//! Host server (`RemoteHostServer`) accepting Direct TCP, P2P ReliableUDP, and TCP Relay clients.
+//!
+//! Runs a closed-loop `AdaptiveBitrateController` per client session with DXGI/GDI capture,
+//! Media Foundation H.264 (HW-first + DRS) or TileDelta v2, dynamic-bitrate Opus / ADPCM audio,
+//! Win32 SendInput + Clipboard, and bidirectional FileTransferManager.
+
+use crate::rendezvous::IncomingRendezvousTransport;
+use crate::settings::AppSettings;
+use chrono::Utc;
+use nyan_codec::{
+    encode_ima_adpcm_stereo, OpusStereoEncoder, TileDeltaEncoder, VideoEncoder,
+};
+use nyan_crypto::{
+    build_identity_challenge_message, compute_auth_proof, constant_time_equal,
+    derive_session_keys, hash_same_account_token, hash_temp_password, random_bytes,
+    Aes256GcmCipher, EcdhKeyPair,
+};
+use nyan_transport::{
+    AdaptiveBitrateController, FileTransferManager, ReliableUdpChannel, SecureConnection,
+    SecureReader, SecureWriter,
+};
+use nyan_win_capture::{enumerate_monitors, CaptureBackendMode, ScreenCaptureManager};
+use nyan_win_input::{ClipboardBridge, InputInjector};
+use nyan_win_media::{MfH264Encoder, WasapiLoopbackCapturer};
+use nyan_wire::{
+    deserialize_client_hello, deserialize_key_event, deserialize_mouse_event,
+    deserialize_network_feedback, deserialize_ping_payload, deserialize_session_config,
+    deserialize_special_action, deserialize_switch_monitor, serialize_audio_frame,
+    serialize_auth_result, serialize_monitor_list, serialize_ping_payload,
+    serialize_server_hello, serialize_video_frame, AudioCodecType, AudioFrameMsg, AuthResultMsg,
+    MonitorInfo, MsgType, ServerHelloMsg, SessionConfigMsg, SessionPermissions, VideoCodecType,
+    VideoFrameMsg, FEEDBACK_FLAG_NEED_KEYFRAME, PROTOCOL_VERSION,
+};
+use parking_lot::{Mutex, RwLock};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, oneshot, watch};
+
+#[derive(Debug, Clone)]
+pub struct HostSessionInfo {
+    pub session_id: u64,
+    pub client_name: String,
+    pub peer_ip: String,
+    pub transport_label: String,
+    pub active_codec: VideoCodecType,
+    pub active_backend: String,
+    pub bytes_sent: u64,
+    pub bytes_received: u64,
+    pub connected_at_secs: i64,
+    pub permissions: SessionPermissions,
+    pub current_fps: u8,
+    pub current_bitrate_kbps: u32,
+    pub render_scale: f32,
+}
+
+pub struct ApprovalRequest {
+    pub session_id: u64,
+    pub client_name: String,
+    pub peer_ip: String,
+    pub default_permissions: SessionPermissions,
+    pub responder: oneshot::Sender<(bool, SessionPermissions)>,
+}
+
+struct ActiveSessionEntry {
+    info: Arc<RwLock<HostSessionInfo>>,
+    permissions: Arc<RwLock<SessionPermissions>>,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HostServerStatus {
+    pub listening: bool,
+    pub listen_port: u16,
+    pub error: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct RemoteHostServer {
+    settings: AppSettings,
+    status: Arc<RwLock<HostServerStatus>>,
+    sessions: Arc<RwLock<HashMap<u64, ActiveSessionEntry>>>,
+    next_session_id: Arc<AtomicU64>,
+    approval_tx: mpsc::UnboundedSender<ApprovalRequest>,
+    rebind_tx: mpsc::UnboundedSender<()>,
+    stopped: Arc<AtomicBool>,
+}
+
+impl RemoteHostServer {
+    /// Starts the host server (TCP listener + incoming Rendezvous P2P/Relay consumer).
+    /// Returns `(server_handle, approval_receiver)` so the UI can display incoming approval dialogs.
+    pub fn start(
+        settings: AppSettings,
+        mut incoming_rendezvous_rx: mpsc::UnboundedReceiver<IncomingRendezvousTransport>,
+    ) -> (Self, mpsc::UnboundedReceiver<ApprovalRequest>) {
+        let (approval_tx, approval_rx) = mpsc::unbounded_channel();
+        let (rebind_tx, mut rebind_rx) = mpsc::unbounded_channel();
+        let status = Arc::new(RwLock::new(HostServerStatus {
+            listening: false,
+            listen_port: settings.snapshot().listen_port,
+            error: None,
+        }));
+        let sessions = Arc::new(RwLock::new(HashMap::new()));
+        let next_session_id = Arc::new(AtomicU64::new(1));
+        let stopped = Arc::new(AtomicBool::new(false));
+
+        let server = Self {
+            settings: settings.clone(),
+            status: Arc::clone(&status),
+            sessions: Arc::clone(&sessions),
+            next_session_id: Arc::clone(&next_session_id),
+            approval_tx,
+            rebind_tx,
+            stopped: Arc::clone(&stopped),
+        };
+
+        // Task 1: Direct TCP Listener
+        let srv_tcp = server.clone();
+        tokio::spawn(async move {
+            loop {
+                if srv_tcp.stopped.load(Ordering::Relaxed) {
+                    return;
+                }
+                let snap = srv_tcp.settings.snapshot();
+                if !snap.host_enabled {
+                    *srv_tcp.status.write() = HostServerStatus {
+                        listening: false,
+                        listen_port: snap.listen_port,
+                        error: None,
+                    };
+                    if rebind_rx.recv().await.is_none() {
+                        return;
+                    }
+                    continue;
+                }
+
+                let bind_addr = format!("0.0.0.0:{}", snap.listen_port);
+                match TcpListener::bind(&bind_addr).await {
+                    Ok(listener) => {
+                        let actual_port = listener
+                            .local_addr()
+                            .map(|a| a.port())
+                            .unwrap_or(snap.listen_port);
+                        *srv_tcp.status.write() = HostServerStatus {
+                            listening: true,
+                            listen_port: actual_port,
+                            error: None,
+                        };
+                        tracing::info!(port = actual_port, "Nyan-Desk Host TCP listening");
+
+                        loop {
+                            tokio::select! {
+                                _ = rebind_rx.recv() => {
+                                    break;
+                                }
+                                accept_res = listener.accept() => {
+                                    match accept_res {
+                                        Ok((stream, addr)) => {
+                                            if srv_tcp.settings.snapshot().host_enabled {
+                                                srv_tcp.spawn_tcp_session(
+                                                    stream,
+                                                    addr.ip().to_string(),
+                                                    "TCP 直连".to_string(),
+                                                    None,
+                                                );
+                                            }
+                                        }
+                                        Err(e) => {
+                                            tracing::warn!(error = %e, "Host accept error");
+                                            tokio::time::sleep(Duration::from_millis(100)).await;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        *srv_tcp.status.write() = HostServerStatus {
+                            listening: false,
+                            listen_port: snap.listen_port,
+                            error: Some(format!("端口 {} 监听失败: {e}", snap.listen_port)),
+                        };
+                        tokio::select! {
+                            _ = rebind_rx.recv() => {}
+                            _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                        }
+                    }
+                }
+            }
+        });
+
+        // Task 2: Incoming P2P / Relay connections from RendezvousClient
+        let srv_rdv = server.clone();
+        tokio::spawn(async move {
+            while let Some(incoming) = incoming_rendezvous_rx.recv().await {
+                if srv_rdv.stopped.load(Ordering::Relaxed) || !srv_rdv.settings.snapshot().host_enabled
+                {
+                    continue;
+                }
+                match incoming {
+                    IncomingRendezvousTransport::Udp {
+                        channel,
+                        same_account,
+                        account_auth_token,
+                        ..
+                    } => {
+                        let peer_ip = channel.peer_addr().ip().to_string();
+                        let auth_tok = if same_account {
+                            account_auth_token
+                        } else {
+                            None
+                        };
+                        srv_rdv.spawn_udp_session(channel, peer_ip, "P2P UDP".to_string(), auth_tok);
+                    }
+                    IncomingRendezvousTransport::TcpRelay {
+                        stream,
+                        same_account,
+                        account_auth_token,
+                        ..
+                    } => {
+                        let peer_ip = stream
+                            .peer_addr()
+                            .map(|a| a.ip().to_string())
+                            .unwrap_or_else(|_| "Relay".to_string());
+                        let auth_tok = if same_account {
+                            account_auth_token
+                        } else {
+                            None
+                        };
+                        srv_rdv.spawn_tcp_session(stream, peer_ip, "加密中继".to_string(), auth_tok);
+                    }
+                }
+            }
+        });
+
+        (server, approval_rx)
+    }
+
+    pub fn notify_config_changed(&self) {
+        let _ = self.rebind_tx.send(());
+    }
+
+    pub fn status(&self) -> HostServerStatus {
+        self.status.read().clone()
+    }
+
+    pub fn active_sessions(&self) -> Vec<HostSessionInfo> {
+        self.sessions
+            .read()
+            .values()
+            .map(|e| e.info.read().clone())
+            .collect()
+    }
+
+    pub fn update_session_permissions(&self, session_id: u64, perms: SessionPermissions) {
+        if let Some(entry) = self.sessions.read().get(&session_id) {
+            *entry.permissions.write() = perms;
+            entry.info.write().permissions = perms;
+        }
+    }
+
+    pub fn disconnect_session(&self, session_id: u64) {
+        if let Some(entry) = self.sessions.read().get(&session_id) {
+            let _ = entry.shutdown_tx.send(true);
+        }
+    }
+
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        let _ = self.rebind_tx.send(());
+        let ids: Vec<u64> = self.sessions.read().keys().copied().collect();
+        for id in ids {
+            self.disconnect_session(id);
+        }
+    }
+
+    fn spawn_tcp_session(
+        &self,
+        stream: TcpStream,
+        peer_ip: String,
+        transport_label: String,
+        same_account_token: Option<String>,
+    ) {
+        let Ok((reader, writer)) = SecureConnection::from_tcp(stream) else {
+            return;
+        };
+        self.spawn_session(reader, writer, peer_ip, transport_label, same_account_token);
+    }
+
+    fn spawn_udp_session(
+        &self,
+        channel: ReliableUdpChannel,
+        peer_ip: String,
+        transport_label: String,
+        same_account_token: Option<String>,
+    ) {
+        let (reader, writer) = SecureConnection::from_udp(channel);
+        self.spawn_session(reader, writer, peer_ip, transport_label, same_account_token);
+    }
+
+    fn spawn_session(
+        &self,
+        reader: SecureReader,
+        writer: SecureWriter,
+        peer_ip: String,
+        transport_label: String,
+        same_account_token: Option<String>,
+    ) {
+        let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
+        let settings = self.settings.clone();
+        let sessions = Arc::clone(&self.sessions);
+        let approval_tx = self.approval_tx.clone();
+
+        tokio::spawn(async move {
+            run_host_client_session(
+                session_id,
+                reader,
+                writer,
+                peer_ip,
+                transport_label,
+                same_account_token,
+                settings,
+                sessions,
+                approval_tx,
+            )
+            .await;
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_host_client_session(
+    session_id: u64,
+    mut reader: SecureReader,
+    writer: SecureWriter,
+    peer_ip: String,
+    transport_label: String,
+    same_account_token: Option<String>,
+    settings: AppSettings,
+    sessions: Arc<RwLock<HashMap<u64, ActiveSessionEntry>>>,
+    approval_tx: mpsc::UnboundedSender<ApprovalRequest>,
+) {
+    let snap = settings.snapshot();
+    let ecdh = match EcdhKeyPair::generate() {
+        Ok(k) => k,
+        Err(_) => return,
+    };
+    let server_nonce = match random_bytes(32) {
+        Ok(n) => n,
+        Err(_) => return,
+    };
+    let unattended_creds = settings.unattended_credentials();
+    let unattended_salt = unattended_creds
+        .as_ref()
+        .map(|(s, _)| s.clone())
+        .unwrap_or_default();
+
+    let id_kp = settings.identity_keypair();
+    let challenge =
+        build_identity_challenge_message(ecdh.public_key_raw64(), &server_nonce, &snap.device_id);
+    let Ok(identity_sig) = id_kp.sign_challenge_message(&challenge) else {
+        return;
+    };
+
+    let server_hello = ServerHelloMsg {
+        protocol_version: PROTOCOL_VERSION,
+        host_name: snap.host_name.clone(),
+        device_id: snap.device_id.clone(),
+        server_ecdh_pub_key: ecdh.public_key_raw64().to_vec(),
+        server_nonce: server_nonce.clone(),
+        unattended_salt,
+        has_unattended_password: unattended_creds.is_some(),
+        identity_pub_key: id_kp.public_key_raw64().to_vec(),
+        identity_signature: identity_sig.to_vec(),
+    };
+    if writer
+        .send_plaintext_frame(MsgType::ServerHello, serialize_server_hello(&server_hello))
+        .is_err()
+    {
+        return;
+    }
+
+    // Receive ClientHello (10s handshake timeout)
+    let client_hello_frame =
+        match tokio::time::timeout(Duration::from_secs(10), reader.recv_frame()).await {
+            Ok(Ok(f)) if f.msg_type == MsgType::ClientHello => f,
+            _ => {
+                writer.close();
+                return;
+            }
+        };
+    let Ok(client_hello) = deserialize_client_hello(&client_hello_frame.payload) else {
+        writer.close();
+        return;
+    };
+    if client_hello.protocol_version != PROTOCOL_VERSION {
+        writer.close();
+        return;
+    }
+
+    let Ok(shared_secret) = ecdh.derive_shared_secret(&client_hello.client_ecdh_pub_key) else {
+        writer.close();
+        return;
+    };
+    let Ok(keys) = derive_session_keys(&shared_secret, &server_nonce, &client_hello.client_nonce)
+    else {
+        writer.close();
+        return;
+    };
+
+    let Ok(send_cipher) = Aes256GcmCipher::new(&keys.s2c_key, &keys.s2c_salt) else {
+        writer.close();
+        return;
+    };
+    let Ok(recv_cipher) = Aes256GcmCipher::new(&keys.c2s_key, &keys.c2s_salt) else {
+        writer.close();
+        return;
+    };
+
+    // Upgrade connection to AES-256-GCM immediately before sending AuthResult
+    reader.enable_decryption(recv_cipher);
+    if writer.enable_encryption(send_cipher).is_err() {
+        writer.close();
+        return;
+    }
+
+    // Verify authentication proofs: temp password, unattended password, or same-account zero-auth token
+    let temp_digest = hash_temp_password(&settings.temp_password(), &snap.device_id);
+    let expected_temp_proof = compute_auth_proof(
+        &keys.auth_key,
+        &temp_digest,
+        &server_nonce,
+        &client_hello.client_nonce,
+    );
+    let mut auth_ok = !client_hello.temp_password_proof.is_empty()
+        && constant_time_equal(&client_hello.temp_password_proof, &expected_temp_proof);
+
+    if !auth_ok {
+        if let Some((_, unatt_hash)) = &unattended_creds {
+            let expected_unatt = compute_auth_proof(
+                &keys.auth_key,
+                unatt_hash,
+                &server_nonce,
+                &client_hello.client_nonce,
+            );
+            if !client_hello.unattended_proof.is_empty()
+                && constant_time_equal(&client_hello.unattended_proof, &expected_unatt)
+            {
+                auth_ok = true;
+            }
+        }
+    }
+
+    let mut via_same_account = false;
+    if !auth_ok {
+        if let Some(acct_tok) = &same_account_token {
+            if !acct_tok.is_empty() && !client_hello.same_account_proof.is_empty() {
+                let acct_digest = hash_same_account_token(acct_tok);
+                let expected_acct = compute_auth_proof(
+                    &keys.auth_key,
+                    &acct_digest,
+                    &server_nonce,
+                    &client_hello.client_nonce,
+                );
+                if constant_time_equal(&client_hello.same_account_proof, &expected_acct) {
+                    auth_ok = true;
+                    via_same_account = true;
+                }
+            }
+        }
+    }
+
+    let mut permissions = snap.default_permissions;
+    let mut reject_reason = String::new();
+
+    if !auth_ok {
+        reject_reason = "访问密码错误".to_string();
+    } else if snap.require_approval && !via_same_account {
+        let (tx, rx) = oneshot::channel();
+        let req = ApprovalRequest {
+            session_id,
+            client_name: client_hello.client_name.clone(),
+            peer_ip: peer_ip.clone(),
+            default_permissions: permissions,
+            responder: tx,
+        };
+        if approval_tx.send(req).is_ok() {
+            match tokio::time::timeout(Duration::from_secs(32), rx).await {
+                Ok(Ok((true, granted))) => {
+                    permissions = granted;
+                }
+                Ok(Ok((false, _))) => {
+                    auth_ok = false;
+                    reject_reason = "远端主机拒绝了本次控制请求".to_string();
+                }
+                _ => {
+                    auth_ok = false;
+                    reject_reason = "等待主机人工确认超时".to_string();
+                }
+            }
+        }
+    }
+
+    let monitors = enumerate_monitors();
+    let auth_res = AuthResultMsg {
+        accepted: auth_ok,
+        error_message: reject_reason,
+        permissions,
+        monitors: monitors.clone(),
+        active_monitor: monitors.first().map(|m| m.index).unwrap_or(0),
+    };
+    let _ = writer.send_frame(MsgType::AuthResult, serialize_auth_result(&auth_res));
+    if !auth_ok {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        writer.close();
+        return;
+    }
+
+    // Register active session
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let perms_arc = Arc::new(RwLock::new(permissions));
+    let info_arc = Arc::new(RwLock::new(HostSessionInfo {
+        session_id,
+        client_name: client_hello.client_name.clone(),
+        peer_ip: peer_ip.clone(),
+        transport_label: transport_label.clone(),
+        active_codec: snap.preferred_codec,
+        active_backend: "初始化中".to_string(),
+        bytes_sent: 0,
+        bytes_received: 0,
+        connected_at_secs: Utc::now().timestamp(),
+        permissions,
+        current_fps: snap.target_fps,
+        current_bitrate_kbps: 0,
+        render_scale: 1.0,
+    }));
+
+    sessions.write().insert(
+        session_id,
+        ActiveSessionEntry {
+            info: Arc::clone(&info_arc),
+            permissions: Arc::clone(&perms_arc),
+            shutdown_tx: shutdown_tx.clone(),
+        },
+    );
+
+    // Shared real-time streaming controls between async network loop and capture/audio threads
+    let active_config = Arc::new(RwLock::new(SessionConfigMsg {
+        preferred_codec: snap.preferred_codec,
+        quality: snap.default_quality,
+        target_fps: snap.target_fps,
+        audio_enabled: snap.audio_enabled,
+        clipboard_enabled: snap.clipboard_sync_enabled,
+        preferred_audio_codec: snap.preferred_audio_codec,
+    }));
+    let active_monitor_idx = Arc::new(AtomicI32::new(auth_res.active_monitor));
+    let active_monitors = Arc::new(RwLock::new(monitors));
+    let force_keyframe = Arc::new(AtomicBool::new(true));
+    let config_dirty = Arc::new(AtomicBool::new(true));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let target_audio_bps = Arc::new(AtomicU32::new(48_000));
+
+    let init_mon = active_monitors
+        .read()
+        .first()
+        .cloned()
+        .unwrap_or_default();
+    let abr = Arc::new(Mutex::new(AdaptiveBitrateController::new(
+        snap.default_quality,
+        snap.target_fps,
+        init_mon.width.max(640) as u32,
+        init_mon.height.max(360) as u32,
+        snap.audio_enabled,
+    )));
+
+    let start_instant = Instant::now();
+
+    // ---- Spawn Capture & Adaptive Encode Worker Thread ----
+    let cap_writer = writer.clone();
+    let cap_stop = Arc::clone(&stop_flag);
+    let cap_cfg = Arc::clone(&active_config);
+    let cap_mon_idx = Arc::clone(&active_monitor_idx);
+    let cap_monitors = Arc::clone(&active_monitors);
+    let cap_force_key = Arc::clone(&force_keyframe);
+    let cap_cfg_dirty = Arc::clone(&config_dirty);
+    let cap_abr = Arc::clone(&abr);
+    let cap_info = Arc::clone(&info_arc);
+    let cap_audio_bps = Arc::clone(&target_audio_bps);
+    let cap_mode: CaptureBackendMode = snap.capture_backend.into();
+
+    let capture_thread = std::thread::Builder::new()
+        .name(format!("nyan-host-cap-{session_id}"))
+        .spawn(move || {
+            let mut capturer = ScreenCaptureManager::new(cap_mode);
+            let mut h264_enc: Option<MfH264Encoder> = None;
+            let mut tile_enc = TileDeltaEncoder::new();
+            let mut cur_codec = VideoCodecType::H264;
+            let mut cur_monitor = cap_mon_idx.load(Ordering::Relaxed);
+            let mut frame_id: u64 = 0;
+            let mut last_frame_sent_at = Instant::now();
+            let mut last_change_at = Instant::now();
+
+            while !cap_stop.load(Ordering::Relaxed) && !cap_writer.is_closed() {
+                let loop_start = Instant::now();
+                let now_ms = start_instant.elapsed().as_millis() as i64;
+
+                // Feed UDP telemetry into ABR if running over ReliableUDP
+                if let Some(udp_tel) = cap_writer.transport_telemetry() {
+                    cap_abr.lock().on_transport_telemetry(&udp_tel, now_ms);
+                }
+
+                // Check monitor switch
+                let req_mon = cap_mon_idx.load(Ordering::Relaxed);
+                if req_mon != cur_monitor {
+                    capturer.select_monitor(req_mon);
+                    cur_monitor = capturer.active_monitor_index();
+                    *cap_monitors.write() = capturer.monitors().to_vec();
+                    cap_force_key.store(true, Ordering::Relaxed);
+                    cap_cfg_dirty.store(true, Ordering::Relaxed);
+                }
+
+                // Apply SessionConfig changes
+                let cfg_snap = *cap_cfg.read();
+                if cap_cfg_dirty.swap(false, Ordering::AcqRel) {
+                    cur_codec = cfg_snap.preferred_codec;
+                    let mon = capturer.active_monitor();
+                    cap_abr.lock().set_config(
+                        cfg_snap.quality,
+                        cfg_snap.target_fps,
+                        mon.width.max(640) as u32,
+                        mon.height.max(360) as u32,
+                        cfg_snap.audio_enabled,
+                    );
+                    if cur_codec == VideoCodecType::H264 {
+                        let enc = h264_enc.get_or_insert_with(MfH264Encoder::new);
+                        if !enc.configure(
+                            mon.width.max(320) as u32,
+                            mon.height.max(240) as u32,
+                            cfg_snap.target_fps,
+                            cfg_snap.quality,
+                        ) {
+                            tracing::warn!("MF H.264 unavailable, falling back to Tile-Delta");
+                            cur_codec = VideoCodecType::TileDelta;
+                        }
+                    }
+                    tile_enc.configure(
+                        mon.width.max(320) as u32,
+                        mon.height.max(240) as u32,
+                        cfg_snap.target_fps,
+                        cfg_snap.quality,
+                    );
+                    cap_force_key.store(true, Ordering::Relaxed);
+                }
+
+                // Evaluate closed-loop ABR decision using media backlog ONLY (excludes Bulk!)
+                let media_backlog = cap_writer.media_backlog_bytes();
+                let decision = cap_abr.lock().evaluate(now_ms, media_backlog);
+
+                // Dynamically tune TCP kernel send buffer & Opus audio bitrate
+                cap_writer.set_tcp_send_buffer_size(decision.recommended_tcp_sndbuf_bytes);
+                cap_audio_bps.store(decision.target_audio_bitrate_bps, Ordering::Relaxed);
+
+                // Update live dashboard snapshot
+                {
+                    let mut info = cap_info.write();
+                    info.active_codec = cur_codec;
+                    info.active_backend = capturer.active_backend_label().to_string();
+                    info.bytes_sent = cap_writer.bytes_sent();
+                    info.bytes_received = cap_writer.bytes_received();
+                    info.current_fps = decision.effective_fps;
+                    info.current_bitrate_kbps = decision.target_video_bitrate_bps / 1000;
+                    info.render_scale = decision.render_scale;
+                }
+
+                let frame_interval_ms = (1000u64 / (decision.effective_fps.max(10) as u64)).max(15);
+
+                // Pre-encode skip when media queue is saturated — preserves H.264 DPB (NO keyframe storm!)
+                let must_key = cap_force_key.load(Ordering::Acquire);
+                if decision.should_skip_encode && !must_key {
+                    std::thread::sleep(Duration::from_millis(frame_interval_ms.min(20)));
+                    continue;
+                }
+
+                // Capture desktop frame (DXGI returns Ok(None) on static unchanged frames -> 0 bytes!)
+                let cap_timeout = (frame_interval_ms / 2).clamp(4, 16) as u32;
+                let captured_opt = match capturer.capture_frame(cap_timeout, now_ms) {
+                    Ok(opt) => opt,
+                    Err(_) => None,
+                };
+
+                let frame_to_encode = match captured_opt {
+                    Some(f) => {
+                        last_change_at = Instant::now();
+                        Some((f, false))
+                    }
+                    None => {
+                        if must_key {
+                            capturer.last_frame().cloned().map(|mut f| {
+                                f.timestamp_ms = now_ms;
+                                (f, false)
+                            })
+                        } else if cur_codec == VideoCodecType::TileDelta
+                            && tile_enc.needs_progressive_refresh()
+                            && last_change_at.elapsed() >= Duration::from_millis(240)
+                        {
+                            // Progressive crisp refresh once motion settles!
+                            capturer.last_frame().cloned().map(|mut f| {
+                                f.timestamp_ms = now_ms;
+                                (f, true)
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                };
+
+                if let Some((frame, is_progressive_refresh)) = frame_to_encode {
+                    cap_abr
+                        .lock()
+                        .set_source_dimensions(frame.width, frame.height);
+
+                    let force_key_now = cap_force_key.swap(false, Ordering::AcqRel);
+                    let encoded_opt = if cur_codec == VideoCodecType::H264 {
+                        if let Some(enc) = h264_enc.as_mut() {
+                            enc.set_target_bitrate_bps(decision.target_video_bitrate_bps);
+                            enc.set_render_scale(decision.render_scale);
+                            enc.encode(&frame, force_key_now)
+                        } else {
+                            None
+                        }
+                    } else {
+                        tile_enc.set_target_bitrate_bps(decision.target_video_bitrate_bps);
+                        tile_enc.set_render_scale(decision.render_scale);
+                        if is_progressive_refresh {
+                            tile_enc.encode_progressive_refresh(&frame)
+                        } else {
+                            tile_enc.encode(&frame, force_key_now)
+                        }
+                    };
+
+                    if let Some(pkt) = encoded_opt {
+                        frame_id += 1;
+                        let msg = VideoFrameMsg {
+                            frame_id,
+                            timestamp_ms: now_ms,
+                            codec: pkt.codec,
+                            width: pkt.width as u16,
+                            height: pkt.height as u16,
+                            monitor_index: frame.monitor_index,
+                            is_key_frame: pkt.is_key_frame,
+                            payload: pkt.payload,
+                        };
+                        let wire_payload = serialize_video_frame(&msg);
+                        cap_abr
+                            .lock()
+                            .on_frame_encoded(frame_id, now_ms, wire_payload.len());
+                        let _ = cap_writer.send_frame(MsgType::VideoFrame, wire_payload);
+                        last_frame_sent_at = Instant::now();
+                    }
+                } else if last_frame_sent_at.elapsed() >= Duration::from_secs(5) {
+                    // Nothing changed for 5s; sleep gently
+                    std::thread::sleep(Duration::from_millis(12));
+                }
+
+                // Pace capture loop to effective_fps
+                let elapsed = loop_start.elapsed();
+                let target_dur = Duration::from_millis(frame_interval_ms);
+                if elapsed < target_dur {
+                    std::thread::sleep(target_dur - elapsed);
+                }
+            }
+        })
+        .ok();
+
+    // ---- Start WASAPI Loopback Audio Capture with Dynamic Opus Bitrate (only if permitted/enabled) ----
+    let aud_writer = writer.clone();
+    let aud_cfg = Arc::clone(&active_config);
+    let aud_perms = Arc::clone(&perms_arc);
+    let aud_bps = Arc::clone(&target_audio_bps);
+    let mut opus_enc = OpusStereoEncoder::new(48_000);
+    let mut applied_opus_bps = 48_000u32;
+    let mut audio_seq = 0u64;
+
+    let audio_capturer = if permissions.allow_audio && snap.audio_enabled {
+        Some(WasapiLoopbackCapturer::start(move |pcm_stereo| {
+            if aud_writer.is_closed() {
+                return;
+            }
+            let perms = *aud_perms.read();
+            let cfg = *aud_cfg.read();
+            if !perms.allow_audio || !cfg.audio_enabled {
+                return;
+            }
+
+            if cfg.preferred_audio_codec == AudioCodecType::Opus {
+                if let Some(enc) = opus_enc.as_mut() {
+                    let desired_bps = aud_bps.load(Ordering::Relaxed);
+                    if desired_bps != applied_opus_bps {
+                        enc.set_bitrate_bps(desired_bps as i32);
+                        applied_opus_bps = desired_bps;
+                    }
+                    let packets = enc.encode_pcm(pcm_stereo);
+                    for payload in packets {
+                        audio_seq += 1;
+                        let msg = AudioFrameMsg {
+                            seq: audio_seq,
+                            sample_rate: 48_000,
+                            channels: 2,
+                            codec: AudioCodecType::Opus as u8,
+                            payload,
+                        };
+                        let _ =
+                            aud_writer.send_frame(MsgType::AudioFrame, serialize_audio_frame(&msg));
+                    }
+                    return;
+                }
+            }
+
+            audio_seq += 1;
+            let msg = AudioFrameMsg {
+                seq: audio_seq,
+                sample_rate: 48_000,
+                channels: 2,
+                codec: AudioCodecType::ImaAdpcm as u8,
+                payload: encode_ima_adpcm_stereo(pcm_stereo),
+            };
+            let _ = aud_writer.send_frame(MsgType::AudioFrame, serialize_audio_frame(&msg));
+        }))
+    } else {
+        None
+    };
+
+    // ---- Main Async Control, Input, Clipboard & File Transfer Loop ----
+    let mut clipboard = ClipboardBridge::new();
+    let mut file_mgr = FileTransferManager::new();
+    let default_recv_dir = dirs::desktop_dir().unwrap_or_else(|| PathBuf::from("."));
+    let mut maint_tick = tokio::time::interval(Duration::from_millis(25));
+    let mut clip_counter = 0u32;
+
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    let _ = writer.send_frame(
+                        MsgType::Disconnect,
+                        "主机已主动断开连接".as_bytes().to_vec(),
+                    );
+                    break;
+                }
+            }
+            _ = maint_tick.tick() => {
+                if writer.is_closed() {
+                    break;
+                }
+                // Pump active file transfer chunks under bulk backpressure
+                file_mgr.pump_outgoing(&writer);
+
+                // Poll host clipboard every ~300ms
+                clip_counter = clip_counter.wrapping_add(1);
+                if clip_counter % 12 == 0 {
+                    let perms = *perms_arc.read();
+                    let cfg = *active_config.read();
+                    if perms.allow_clipboard && cfg.clipboard_enabled {
+                        if let Some(text) = clipboard.poll_changed_text() {
+                            let _ = writer.send_frame(MsgType::ClipboardText, text.into_bytes());
+                        }
+                    }
+                }
+            }
+            frame_res = reader.recv_frame() => {
+                let Ok(frame) = frame_res else {
+                    break;
+                };
+                let now_ms = start_instant.elapsed().as_millis() as i64;
+                let perms = *perms_arc.read();
+
+                match frame.msg_type {
+                    MsgType::Ping => {
+                        if let Ok((ts, last_rtt)) = deserialize_ping_payload(&frame.payload) {
+                            if last_rtt > 0 {
+                                abr.lock().on_ping_rtt(last_rtt, now_ms);
+                            }
+                            let _ = writer
+                                .send_frame(MsgType::Pong, serialize_ping_payload(ts, last_rtt));
+                        }
+                    }
+                    MsgType::Pong => {
+                        if let Ok((ts, _)) = deserialize_ping_payload(&frame.payload) {
+                            let rtt = (now_ms - ts).clamp(1, 5000) as u32;
+                            abr.lock().on_ping_rtt(rtt, now_ms);
+                        }
+                    }
+                    MsgType::NetworkFeedback => {
+                        if let Ok(fb) = deserialize_network_feedback(&frame.payload) {
+                            abr.lock().on_network_feedback(&fb, now_ms);
+                            if (fb.flags & FEEDBACK_FLAG_NEED_KEYFRAME) != 0 {
+                                force_keyframe.store(true, Ordering::Release);
+                            }
+                        }
+                    }
+                    MsgType::SessionConfig => {
+                        if let Ok(new_cfg) = deserialize_session_config(&frame.payload) {
+                            *active_config.write() = new_cfg;
+                            config_dirty.store(true, Ordering::Release);
+                        }
+                    }
+                    MsgType::SwitchMonitor => {
+                        if let Ok(idx) = deserialize_switch_monitor(&frame.payload) {
+                            active_monitor_idx.store(idx, Ordering::Relaxed);
+                            let mons = enumerate_monitors();
+                            *active_monitors.write() = mons.clone();
+                            let _ = writer.send_frame(
+                                MsgType::MonitorList,
+                                serialize_monitor_list(&mons, idx),
+                            );
+                        }
+                    }
+                    MsgType::RequestKeyframe => {
+                        force_keyframe.store(true, Ordering::Release);
+                    }
+                    MsgType::MouseEvent => {
+                        if perms.allow_input {
+                            if let Ok(m) = deserialize_mouse_event(&frame.payload) {
+                                let cur_idx = active_monitor_idx.load(Ordering::Relaxed);
+                                let mon = active_monitors
+                                    .read()
+                                    .iter()
+                                    .find(|mi| mi.index == cur_idx)
+                                    .cloned()
+                                    .unwrap_or_else(MonitorInfo::default);
+                                InputInjector::inject_mouse(&m, &mon);
+                            }
+                        }
+                    }
+                    MsgType::KeyEvent => {
+                        if perms.allow_input {
+                            if let Ok(k) = deserialize_key_event(&frame.payload) {
+                                InputInjector::inject_key(&k);
+                            }
+                        }
+                    }
+                    MsgType::SpecialAction => {
+                        if perms.allow_input {
+                            if let Ok(act) = deserialize_special_action(&frame.payload) {
+                                InputInjector::inject_special_action(act);
+                            }
+                        }
+                    }
+                    MsgType::ClipboardText => {
+                        if perms.allow_clipboard && active_config.read().clipboard_enabled {
+                            if let Ok(text) = std::str::from_utf8(&frame.payload) {
+                                clipboard.set_text(text);
+                            }
+                        }
+                    }
+                    MsgType::FileListRequest => {
+                        if perms.allow_file_transfer {
+                            file_mgr.handle_file_list_request(&frame.payload, &writer);
+                        }
+                    }
+                    MsgType::FileMkdirRequest => {
+                        if perms.allow_file_transfer {
+                            file_mgr.handle_file_mkdir_request(&frame.payload, &writer);
+                        }
+                    }
+                    MsgType::FileTransferOffer => {
+                        if perms.allow_file_transfer {
+                            file_mgr.handle_offer(&frame.payload, &default_recv_dir, &writer);
+                        }
+                    }
+                    MsgType::FileTransferAccept => {
+                        if perms.allow_file_transfer {
+                            file_mgr.handle_accept(&frame.payload);
+                        }
+                    }
+                    MsgType::FileTransferChunk => {
+                        if perms.allow_file_transfer {
+                            file_mgr.handle_chunk(&frame.payload, &writer);
+                        }
+                    }
+                    MsgType::FileTransferComplete => {
+                        if perms.allow_file_transfer {
+                            file_mgr.handle_complete(&frame.payload);
+                        }
+                    }
+                    MsgType::FileTransferCancel => {
+                        file_mgr.handle_cancel(&frame.payload);
+                    }
+                    MsgType::Disconnect => {
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    stop_flag.store(true, Ordering::SeqCst);
+    writer.close();
+    sessions.write().remove(&session_id);
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Some(mut ac) = audio_capturer {
+            ac.stop();
+        }
+        if let Some(handle) = capture_thread {
+            let _ = handle.join();
+        }
+    })
+    .await;
+}
