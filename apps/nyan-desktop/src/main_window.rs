@@ -3324,7 +3324,7 @@ impl MainWindow {
                                                     .child("Nyan-Desk"),
                                             )
                                             .child(m3_status_pill(
-                                                "v0.2.0 · Material 3",
+                                                concat!("v", env!("CARGO_PKG_VERSION"), " · Material 3"),
                                                 M3Tone::Primary,
                                                 false,
                                                 &t,
@@ -3546,7 +3546,7 @@ impl Render for MainWindow {
                                 .text_xs()
                                 .text_color(t.on_surface_variant)
                                 .truncate()
-                                .child("远程桌面 · v0.2.0"),
+                                .child(concat!("远程桌面 · v", env!("CARGO_PKG_VERSION"))),
                         ),
                 )
                 .into_any_element()

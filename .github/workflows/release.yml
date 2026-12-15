@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_override:
-        description: '测试打包版本号（仅 workflow_dispatch 时用于命名，不创建 Release，例如 v0.2.0）'
+        description: '测试打包版本号（仅 workflow_dispatch 时用于命名，不创建 Release，例如 v0.2.1）'
         required: false
-        default: 'v0.2.0'
+        default: 'v0.2.1'
 
 permissions:
   contents: write
@@ -44,12 +44,12 @@ jobs:
             $tag = $env:GITHUB_REF_NAME
           } else {
             $tag = "${{ github.event.inputs.tag_override }}"
-            if ([string]::IsNullOrWhiteSpace($tag)) { $tag = 'v0.2.0' }
+            if ([string]::IsNullOrWhiteSpace($tag)) { $tag = 'v0.2.1' }
           }
           $fullVersion = $tag.TrimStart('v')
           $baseVersion = ($fullVersion -split '-')[0]
           if ($baseVersion -notmatch '^\d+\.\d+\.\d+$') {
-            $baseVersion = '0.2.0'
+            $baseVersion = '0.2.1'
           }
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "full_version=$fullVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
@@ -158,6 +158,7 @@ jobs:
             全新 **Rust + GPUI Kit** 原生远程桌面客户端（一体化主控 / 被控）单文件绿色便携版发布包。
 
             ### 核心特性
+            - **Material Design 3（Material You）界面**：内置海洋蓝 / 喵紫 / 翠青 / 珊瑚粉 4 套动态主题色与浅/深色色调表面体系、可折叠导航抽屉/图标栏、结构化遥测监控与分组设置体验
             - **高帧率与低延时编解码**：支持最高 120 FPS、D3D11 零拷贝 HEVC / AV1 / H.264 硬件编解码、4:4:4 无损静帧补偿与动态画质自适应调节（ABR）
             - **高成功率多 NAT 穿透**：3 端口 STUN 步长探测、UPnP / NAT-PMP / PCP 主动端口映射、线性端口预测（`PortPredict`）、生日悖论多口喷洒（`BirthdaySpray`）、IPv6 双栈优先及 TCP 同时打开
             - **秒连中继 + 无感热升级**：优先 150 ms 级秒连加密中继出画面，后台并行穿透成功后经 `"NYUP"` HMAC-SHA256 双向鉴权零丢帧热切至 P2P 直连（含 UDP RS-FEC 抗丢包）
