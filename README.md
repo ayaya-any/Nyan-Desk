@@ -1,46 +1,94 @@
 # Nyan-Desk
 
-基于 **C++20 + CMake + Qt 6 (Widgets) + Windows 11 Fluent Design (Mica / Acrylic)** 实现的 Windows 远程桌面控制软件。
+基于 **Rust + GPUI Kit（GPUI Fast D3D11 `DynamicTexture`）+ Material Design 3（Material You）+ Nyan-Desk-Core** 构建的高性能 Windows 一体化远程桌面控制软件（单文件绿色便携版，同时具备主控端与被控端能力，零外部 Qt 运行时依赖）。
 
 ## 核心特性
 
-- **Windows 11 原生 Fluent Design 界面**
-  - 调用 Windows 11 DWM API 实现 **Mica / Mica Alt / Acrylic** 原生桌面材质、圆角窗口、系统深色/浅色主题与系统强调色自动同步。
-  - 纯 C++20 自绘 Fluent 控件库（`FluentWindow`、`FluentCard`、`FluentButton`、`FluentToggleSwitch`、`FluentLineEdit`、`FluentComboBox`、`FluentBadge`、`FluentNavButton`、`FluentToast`）。
-- **一体化主控 / 被控架构**
-  - 单一可执行程序同时具备被控端（Host）与主控端（Client）能力，支持 IP:端口 + 临时随机密码 / 无人值守固定密码直连。
-  - 支持 **UDP 局域网设备自动发现**、历史连接管理、常用设备收藏、接入人工弹窗确认以及运行中动态调整会话权限。
-- **高性能桌面采集与双视频编解码**
-  - **DXGI Desktop Duplication** 硬件桌面采集，异常时自动无缝回退至 **GDI BitBlt**，支持多显示器实时切换与光标合成。
-  - **Windows Media Foundation H.264** 低延迟硬件/软件流编码与 **64×64 脏矩形 Tile-Delta 自适应编码** 双模式，支持运行中热切换画质与帧率。
-- **完整键鼠、音频与双向文件传输**
-  - **SendInput** 虚拟桌面多屏绝对坐标映射与原生 Win32 硬件扫描码透传，支持 `Ctrl+Shift+Esc`、`Win+D`、`Alt+Tab`、`Win+L` 等系统组合键。
-  - **WASAPI 环回音频采集 + 立体声 IMA-ADPCM 4:1 低延迟编码 + WASAPI 渲染播放**。
-  - **双向剪贴板文本同步**（内置防回环去重）。
-  - **双向流式文件传输**：支持双栏文件管理器与直接拖拽本地文件到远程桌面窗口上传，分块传输并附带 **SHA-256 完整性校验**。
-- **端到端加密安全**
-  - 基于 Windows CNG (`bcrypt`)：**ECDH-P256 临时密钥交换 + HKDF-SHA256 会话密钥派生 + HMAC-SHA256 密码证明 + 每帧 AES-256-GCM 认证加密**。
+- **Material Design 3（Material You）原生桌面界面**
+  - 与 `Nyan-Desk-Service`、`Nyan-Desk-android` 统一的设计语言与色板体系：内置 **海洋蓝（Ocean）**、**喵紫（Violet）**、**翠青（Emerald）**、**珊瑚粉（Rose）** 4 套 Material You 动态主题色，支持跟随系统 / 浅色 / 深色模式与完整 5 级色调表面层级实时切换。
+  - **自适应工作区壳层**：可折叠为图标窄栏的 M3 导航抽屉、胶囊选中指示器、底部快捷外观面板及 Windows 系统托盘集成。
+  - **面向桌面任务的信息架构**：双列主控/被控首页控制台、结构化等宽遥测 KPI 的被控会话监控、4 大分组系统设置卡片、可收起 M3 远程会话控制栏以及双栏文件传输视图。
+- **一体化主控 / 被控与跨网互联**
+  - **局域网直连**：默认监听 TCP `19527`，支持 UDP `45819` 局域网设备自动发现、本机一键回环测试、历史连接管理与星标收藏、接入前人工弹窗审批及会话中实时权限开关。
+  - **跨网 9 位设备码互联（对接 `Nyan-Desk-Service`）**：支持同账号在线设备一键免密直连、3 端口 STUN 步长探测、UPnP / NAT-PMP / PCP 主动端口映射与多策略 NAT 穿透（`PortPredict`、`BirthdaySpray`、IPv6 双栈优先、TCP 同时打开）。
+  - **秒连中继 + 无感 P2P 热升级**：优先快速建立加密中继出画面，后台并行穿透成功后经 `"NYUP"` HMAC-SHA256 双向鉴权零丢帧热切至 P2P 直连。
+- **高帧率低延迟音视频与零拷贝 GPU 渲染**
+  - **屏幕采集**：优先使用 **DXGI Desktop Duplication**（支持 D3D11 GPU 零拷贝与脏矩形捕获），不可用时自动回落至 **GDI**；支持多显示器实时切换与最高 **120 FPS** 采集。
+  - **多编码器与弱网自适应**：自动按 **AV1 > H.265 (HEVC) > H.264** 协商 Windows Media Foundation 硬件管线，同时保留 **Tile-Delta** 清晰模式；支持 **静止画面 4:4:4 无损补帧（Hybrid）**、**H.265 4:4:4 色度优先** 以及基于 200ms 遥测的 **闭环自适应码率与动态分辨率缩放（ABR + DRS）**。
+  - **零拷贝画面渲染**：借助 GPUI Fast 原生 D3D11 `DynamicTexture` 直接上传 BGRA8 帧与 Tile-Delta 脏矩形局部区域，无纹理图集抖动。
+  - **音频与弱网抗丢包**：WASAPI 环回音频采集与播放，默认采用动态码率 **Opus（16–48 kbps + FEC + DTX）** 并兼容 **IMA-ADPCM**；P2P UDP 直连支持零队头阻塞数据报 + **GF(256) Cauchy RS-FEC** 前向纠错与 4 级严格 QoS 调度（`Critical > Audio > Video > Bulk`）。
+- **键鼠操控、双向文件传输与端到端安全**
+  - **精准键鼠透传**：`SendInput` 多屏归一化坐标映射与硬件扫描码透传，内置 `Ctrl+Alt+Del`、任务管理器（`Ctrl+Shift+Esc`）、锁屏、显示桌面（`Win+D`）、`Alt+Tab` 组合键，支持桌面 PNG 一键截图与双向文本剪贴板同步。
+  - **双栏安全文件传输**：独立 Bulk 低优限速队列（不阻塞远程画面），全链路 **SHA-256 完整性校验**。
+  - **端到端加密安全**：采用 **ECDH-P256** 临时密钥交换 + **AES-256-GCM** 全帧认证加密、**ECDSA-P256** 长期主机指纹 **TOFU** 防劫持、**PBKDF2-HMAC-SHA256（10,000 轮）** 无人值守固定密码存储，以及可选的 **rustls TLS 1.3** 信令加密与服务端证书 SHA-256 指纹固定。
 
-## 编译构建（Windows 11 + MSVC 2022 + Qt 6）
+## 工作区结构
 
-```powershell
-# 使用 VS 2022 开发者命令环境（或调用 vcvars64.bat）
-cmake --preset win-msvc-release
-cmake --build --preset win-msvc-release
-ctest --test-dir build/release --output-on-failure
+本仓库为 Rust Cargo Workspace，并与跨端核心库 `Nyan-Desk-Core` 通过同级相对路径联动：
+
+```text
+<workspace-root>/
+├── Nyan-Desk-Core/          # 三端共享协议、加密、编解码与传输核心（nyan-wire/crypto/codec/transport）
+└── Nyan-Desk/
+    ├── apps/nyan-desktop/   # Windows 桌面端（GPUI Kit + M3 主题/界面、远程画布、托盘与 UI 集成测试）
+    └── crates/
+        ├── nyan-session/    # 会话引擎、配置持久化、LAN 发现、Rendezvous/NAT 穿透与主/被控调度
+        ├── nyan-win-capture/# DXGI Desktop Duplication 与 GDI 屏幕捕获
+        ├── nyan-win-media/  # Windows Media Foundation 硬件编解码（AV1/HEVC/H.264）与 WASAPI 音频
+        └── nyan-win-input/  # SendInput 键鼠注入与系统安全注意序列（SAS）
 ```
 
-部署 Qt 运行时依赖：
+## 编译、测试与运行
+
+### 环境要求
+
+- Windows 10 / 11（x64）
+- Visual Studio 2022（含「使用 C++ 的桌面开发」MSVC 工具链与 Windows SDK）
+- Rust Stable（`x86_64-pc-windows-msvc`）
+- 同级目录检出 `Nyan-Desk-Core`：
 
 ```powershell
-D:\Qt\6.12.0\msvc2022_64\bin\windeployqt.exe --release build\release\NyanDesk.exe
+git clone https://github.com/ayaya-any/Nyan-Desk-Core.git
+git clone https://github.com/ayaya-any/Nyan-Desk.git
 ```
+
+### 常用命令
+
+在 Visual Studio 2022 开发者命令提示符（或已导入 `vcvars64.bat` 的终端）中执行：
+
+```powershell
+cd Nyan-Desk
+
+# 运行无头 GPUI Kit UI 集成测试（验证 M3 主题/色板切换、导航、侧边栏折叠与弹窗）
+cargo test -p nyan-desktop --test ui_tests
+
+# 运行工作区全部单元测试
+cargo test --workspace
+
+# 静态检查
+cargo clippy --workspace --all-targets
+
+# 构建绿色单文件 Release 可执行程序（自动嵌入图标、Common Controls v6 清单与 8 MB 主线程栈配置）
+cargo build --release --bin NyanDesk
+```
+
+构建产物位于 `target\release\NyanDesk.exe`，双击即可运行。
+
+## 配置与快捷键
+
+- **配置文件路径**：`%APPDATA%\NyanDesk\settings.json`（自动保存设备码、主题模式与 Material You 色板种子、编解码偏好、TOFU 指纹、历史收藏与中继服务配置）。
+- **远程会话快捷键**：按 `F11` 或 `Ctrl + Alt + F` 切换全屏模式。
 
 ## 自动发布（GitHub Actions）
 
-项目已配置 [.github/workflows/release.yml](.github/workflows/release.yml)，推送 `v*` 标签（如 `v0.1.0`）时会自动在 Windows Runner 上编译 Release 版本、运行无头核心测试、调用 `windeployqt` 打包绿色便携版 ZIP 并发布至 GitHub Releases（附带 `SHA256SUMS.txt`）：
+项目已配置 [.github/workflows/release.yml](.github/workflows/release.yml)。推送 `v*` 标签（例如 `v0.2.1`）后，GitHub Actions 会在 `windows-latest` 上自动执行：
+
+1. 检出 `Nyan-Desk` 与 `Nyan-Desk-Core` 并校验 `Cargo.toml` 版本号；
+2. 运行 `Nyan-Desk-Core` 单元测试与 `nyan-desktop` 无头 UI 集成测试；
+3. 编译 `NyanDesk.exe`（Release）并校验内嵌清单包含 `Microsoft.Windows.Common-Controls 6.0.0.0`；
+4. 打包绿色便携版 `Nyan-Desk-<tag>-windows-x64.zip` 与 `SHA256SUMS.txt` 并发布至 GitHub Releases。
 
 ```powershell
-git tag v0.1.0
-git push origin v0.1.0
+git tag -a v0.2.1 -m "Release v0.2.1"
+git push origin master v0.2.1
 ```
