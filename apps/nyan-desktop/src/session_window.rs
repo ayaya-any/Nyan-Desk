@@ -10,6 +10,7 @@
 
 use crate::file_transfer_view::FileTransferView;
 use crate::key_map::keystroke_to_wire;
+use crate::m3_theme::{brand_icon_64, m3, m3_elevated_card, m3_icon_badge, m3_status_pill, M3Tone};
 use crate::remote_canvas::{RemoteCanvasElement, RemoteCanvasState};
 use crate::runtime::AppServices;
 use chrono::Local;
@@ -20,15 +21,15 @@ use gpui_kit::component::{
     h_flex,
     menu::DropdownMenu as _,
     notification::NotificationType,
-    tag::Tag,
+    spinner::Spinner,
     v_flex, ActiveTheme as _, Icon, Sizable as _, TitleBar, WindowExt as _,
 };
 use gpui_kit::{
-    actions, div, prelude::FluentBuilder as _, App, AppContext as _, Context, Entity, FocusHandle,
-    Focusable, InteractiveElement as _, IntoElement, KeyDownEvent, KeyUpEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Render, ScrollDelta,
-    ScrollEvent, SharedString, Styled as _, Task, Window, WindowBounds,
-    Bounds, size, px,
+    actions, div, img, prelude::FluentBuilder as _, px, size, App, AppContext as _, Bounds,
+    Context, Entity, FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyDownEvent,
+    KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
+    ParentElement as _, Render, ScrollDelta, ScrollEvent, SharedString, Styled as _,
+    StyledImage as _, Task, Window, WindowBounds,
 };
 use nyan_session::{
     ClientConnectionState, ClientTelemetrySnapshot, ConnectionTarget, NetworkQualityGrade,
@@ -396,6 +397,8 @@ impl RemoteSessionWindow {
     }
 
     fn render_control_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = m3(cx);
+        let mono_font = cx.theme().mono_font_family.clone();
         let tel = &self.telemetry;
         let peer_title = if tel.peer_name.is_empty() {
             "远程桌面会话".to_string()
@@ -419,7 +422,7 @@ impl RemoteSessionWindow {
         let scale_badge = if tel.dynamic_quality_mode != DynamicQualityMode::Off
             && tel.render_scale_pct < 98
         {
-            format!(" · 动态降质 {}%", tel.render_scale_pct)
+            format!(" · {}%", tel.render_scale_pct)
         } else {
             String::new()
         };
@@ -434,12 +437,12 @@ impl RemoteSessionWindow {
             tel.frame_height,
             scale_badge,
         );
-        let metrics_tag = match tel.network_grade {
-            NetworkQualityGrade::Critical | NetworkQualityGrade::Poor => {
-                Tag::warning().small().child(metrics_label)
-            }
-            _ => Tag::secondary().small().child(metrics_label),
+        let metrics_tone = match tel.network_grade {
+            NetworkQualityGrade::Critical => M3Tone::Error,
+            NetworkQualityGrade::Poor => M3Tone::Warning,
+            _ => M3Tone::Neutral,
         };
+        let (pill_bg, pill_fg, pill_dot) = t.tone_colors(metrics_tone);
 
         let cur_cfg = tel.config;
         let auto_codec = tel.auto_select_codec;
@@ -450,33 +453,64 @@ impl RemoteSessionWindow {
         let monitors = tel.monitors.clone();
         let active_mon = tel.active_monitor;
         let is_muted = tel.muted;
+        let show_files = self.show_file_panel;
 
         h_flex()
             .w_full()
-            .px_3()
+            .px_4()
             .py_2()
-            .gap_2()
-            .bg(cx.theme().secondary)
+            .gap_3()
+            .bg(t.surface_container_low)
             .border_b_1()
-            .border_color(cx.theme().border)
+            .border_color(t.hairline)
             .justify_between()
+            .items_center()
             .child(
                 h_flex()
-                    .gap_2()
+                    .gap_2p5()
+                    .items_center()
                     .min_w_0()
-                    .child(Icon::new(LucideIcon::Monitor).small())
+                    .child(
+                        h_flex()
+                            .size_7()
+                            .flex_shrink_0()
+                            .items_center()
+                            .justify_center()
+                            .rounded(t.shape_sm)
+                            .bg(t.primary_container)
+                            .text_color(t.on_primary_container)
+                            .child(Icon::new(LucideIcon::Monitor).xsmall()),
+                    )
                     .child(div().text_sm().font_semibold().truncate().child(peer_title))
-                    .child(metrics_tag),
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_1p5()
+                            .px_2p5()
+                            .py_1()
+                            .rounded(t.shape_full)
+                            .bg(pill_bg)
+                            .text_color(pill_fg)
+                            .text_xs()
+                            .font_medium()
+                            .font_family(mono_font)
+                            .child(div().size_1p5().rounded(t.shape_full).bg(pill_dot))
+                            .child(metrics_label),
+                    ),
             )
             .child(
                 h_flex()
                     .gap_1()
+                    .items_center()
+                    .flex_shrink_0()
                     // Monitor selector dropdown when host has multiple monitors
                     .when(monitors.len() > 1, |el| {
                         el.child(
                             Button::new("rs-monitor-btn")
                                 .ghost()
                                 .small()
+                                .rounded(t.shape_full)
                                 .icon(Icon::new(LucideIcon::Monitor))
                                 .label(format!("屏幕 {}", active_mon + 1))
                                 .dropdown_menu(move |mut menu, _, _| {
@@ -500,6 +534,7 @@ impl RemoteSessionWindow {
                         Button::new("rs-scale-toggle")
                             .ghost()
                             .small()
+                            .rounded(t.shape_full)
                             .label(if self.fit_to_window { "适应窗口" } else { "1:1 原尺寸" })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.fit_to_window = !this.fit_to_window;
@@ -511,6 +546,7 @@ impl RemoteSessionWindow {
                         Button::new("rs-quality-menu")
                             .ghost()
                             .small()
+                            .rounded(t.shape_full)
                             .icon(Icon::new(LucideIcon::SlidersHorizontal))
                             .label("画质与编码")
                             .dropdown_menu(move |menu, _, _| {
@@ -625,6 +661,7 @@ impl RemoteSessionWindow {
                         Button::new("rs-keys-menu")
                             .ghost()
                             .small()
+                            .rounded(t.shape_full)
                             .icon(Icon::new(LucideIcon::Keyboard))
                             .label("组合键")
                             .dropdown_menu(|menu, _, _| {
@@ -635,11 +672,30 @@ impl RemoteSessionWindow {
                                     .menu("切换窗口 (Alt+Tab)", Box::new(SendAltTab))
                             }),
                     )
+                    // File transfer panel toggle (shows tonal active fill when open)
+                    .child(
+                        Button::new("rs-file-btn")
+                            .small()
+                            .rounded(t.shape_full)
+                            .toggled(show_files)
+                            .when(show_files, |b| b.secondary())
+                            .when(!show_files, |b| b.ghost())
+                            .icon(Icon::new(LucideIcon::FolderOpen))
+                            .label("文件")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_file_panel = !this.show_file_panel;
+                                cx.notify();
+                            })),
+                    )
                     // Mute toggle
                     .child(
                         Button::new("rs-mute-btn")
-                            .ghost()
                             .small()
+                            .rounded(t.shape_full)
+                            .toggled(is_muted)
+                            .when(is_muted, |b| b.secondary())
+                            .when(!is_muted, |b| b.ghost())
+                            .accessibility_label(if is_muted { "取消静音" } else { "静音远端音频" })
                             .icon(Icon::new(if is_muted {
                                 LucideIcon::VolumeX
                             } else {
@@ -650,23 +706,13 @@ impl RemoteSessionWindow {
                                 this.session.set_muted(!is_muted);
                             })),
                     )
-                    // File transfer toggle
-                    .child(
-                        Button::new("rs-file-btn")
-                            .ghost()
-                            .small()
-                            .icon(Icon::new(LucideIcon::FolderOpen))
-                            .label("文件")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_file_panel = !this.show_file_panel;
-                                cx.notify();
-                            })),
-                    )
                     // Screenshot button
                     .child(
                         Button::new("rs-shot-btn")
                             .ghost()
                             .small()
+                            .rounded(t.shape_full)
+                            .accessibility_label("保存画面截图")
                             .icon(Icon::new(LucideIcon::Camera))
                             .tooltip("保存当前画面 PNG 截图到桌面")
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -678,6 +724,8 @@ impl RemoteSessionWindow {
                         Button::new("rs-fullscreen-btn")
                             .ghost()
                             .small()
+                            .rounded(t.shape_full)
+                            .accessibility_label("切换全屏")
                             .icon(Icon::new(LucideIcon::Maximize2))
                             .tooltip("全屏切换 (F11 / Ctrl+Alt+F)")
                             .on_click(|_, window, _| {
@@ -689,6 +737,8 @@ impl RemoteSessionWindow {
                         Button::new("rs-collapse-bar")
                             .ghost()
                             .small()
+                            .rounded(t.shape_full)
+                            .accessibility_label("收起控制栏")
                             .icon(Icon::new(LucideIcon::PinOff))
                             .tooltip("收起控制栏")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -701,6 +751,7 @@ impl RemoteSessionWindow {
                         Button::new("rs-disconnect-btn")
                             .danger()
                             .small()
+                            .rounded(t.shape_full)
                             .icon(Icon::new(LucideIcon::Power))
                             .label("断开")
                             .on_click(cx.listener(|this, _, window, _| {
@@ -928,32 +979,43 @@ impl Render for RemoteSessionWindow {
             .on_key_up(cx.listener(|this, ev: &KeyUpEvent, window, cx| {
                 this.handle_key_event(&ev.keystroke, false, window, cx);
             }))
-            // Custom Window TitleBar
-            .child(
+            // Custom M3 Window TitleBar
+            .child({
+                let t = m3(cx);
                 TitleBar::new().child(
                     h_flex()
                         .gap_2()
                         .items_center()
-                        .child(div().text_xs().font_medium().child(peer_label)),
-                ),
-            )
-            // Collapsible control bar
+                        .child(
+                            img(brand_icon_64())
+                                .size_4()
+                                .object_fit(ObjectFit::Contain),
+                        )
+                        .child(div().text_xs().font_semibold().child(peer_label))
+                        .when(self.show_file_panel, |el| {
+                            el.child(m3_status_pill("文件传输", M3Tone::Primary, false, &t))
+                        }),
+                )
+            })
+            // Collapsible M3 control bar
             .when(!self.toolbar_collapsed, |el| {
                 el.child(self.render_control_bar(cx))
             })
             .when(self.toolbar_collapsed, |el| {
+                let t = m3(cx);
                 el.child(
                     h_flex()
                         .w_full()
                         .justify_center()
                         .py_1()
-                        .bg(cx.theme().secondary)
+                        .bg(t.surface_container_low)
                         .border_b_1()
-                        .border_color(cx.theme().border)
+                        .border_color(t.hairline)
                         .child(
                             Button::new("rs-expand-bar")
-                                .ghost()
+                                .secondary()
                                 .xsmall()
+                                .rounded(t.shape_full)
                                 .icon(Icon::new(LucideIcon::Pin))
                                 .label("展开远程控制栏")
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -963,14 +1025,14 @@ impl Render for RemoteSessionWindow {
                         ),
                 )
             })
-            // Main Viewport: GPU DynamicTexture Video Surface OR File Transfer Overlay OR Status Banner
+            // Main Viewport: GPU DynamicTexture Video Surface OR File Transfer Overlay OR M3 Status Card
             .child(
                 div()
                     .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .bg(cx.theme().muted)
+                    .bg(m3(cx).surface_dim)
                     .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, _| {
                         this.handle_mouse_move(ev);
                     }))
@@ -1024,11 +1086,12 @@ impl Render for RemoteSessionWindow {
                         el.child(self.file_view.clone())
                     })
                     .when(!is_connected, |el| {
+                        let t = m3(cx);
                         let (title, detail, is_err) = match &self.telemetry.state {
                             ClientConnectionState::Connecting(s) => ("正在建立安全连接", s.clone(), false),
                             ClientConnectionState::Authenticating => (
                                 "正在进行端到端加密认证",
-                                "ECDH-P256 密钥交换 · ECDSA-P256 主机指纹校验中...".to_string(),
+                                "ECDH-P256 密钥交换 · ECDSA-P256 主机指纹校验中…".to_string(),
                                 false,
                             ),
                             ClientConnectionState::Disconnected(reason) => {
@@ -1041,22 +1104,46 @@ impl Render for RemoteSessionWindow {
                                 .size_full()
                                 .items_center()
                                 .justify_center()
-                                .gap_3()
                                 .p_6()
                                 .child(
-                                    v_flex()
+                                    m3_elevated_card(&t)
                                         .w_96()
-                                        .p_5()
-                                        .gap_3()
-                                        .bg(cx.theme().background)
-                                        .border_1()
-                                        .border_color(cx.theme().border)
-                                        .rounded(cx.theme().radius_lg)
-                                        .child(div().text_base().font_semibold().child(title))
+                                        .p_6()
+                                        .gap_4()
+                                        .child(
+                                            h_flex()
+                                                .gap_3()
+                                                .items_center()
+                                                .child(if is_err {
+                                                    m3_icon_badge(
+                                                        LucideIcon::CircleAlert,
+                                                        M3Tone::Error,
+                                                        &t,
+                                                    )
+                                                    .into_any_element()
+                                                } else {
+                                                    h_flex()
+                                                        .size_9()
+                                                        .flex_shrink_0()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .rounded(t.shape_md)
+                                                        .bg(t.primary_container)
+                                                        .text_color(t.on_primary_container)
+                                                        .child(Spinner::new().small())
+                                                        .into_any_element()
+                                                })
+                                                .child(
+                                                    div()
+                                                        .text_base()
+                                                        .font_semibold()
+                                                        .child(title),
+                                                ),
+                                        )
                                         .child(
                                             div()
                                                 .text_sm()
-                                                .text_color(cx.theme().muted_foreground)
+                                                .text_color(t.on_surface_variant)
                                                 .child(detail),
                                         )
                                         .when(is_err, |card| {
@@ -1064,6 +1151,7 @@ impl Render for RemoteSessionWindow {
                                                 h_flex().justify_end().gap_2().child(
                                                     Button::new("rs-close-disconnected")
                                                         .primary()
+                                                        .rounded(t.shape_full)
                                                         .label("关闭窗口")
                                                         .on_click(|_, window, _| {
                                                             window.remove_window();

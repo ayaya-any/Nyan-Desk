@@ -1,5 +1,6 @@
 //! Dual-pane local/remote file browser and SHA-256 verified transfer queue.
 
+use crate::m3_theme::{m3, m3_divider, m3_elevated_card, m3_icon_badge, m3_status_pill, M3Tone};
 use crate::runtime::format_traffic_bytes;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::StyledExt as _;
@@ -10,7 +11,6 @@ use gpui_kit::component::{
     notification::NotificationType,
     progress::Progress,
     scroll::ScrollableElement as _,
-    tag::Tag,
     v_flex, ActiveTheme as _, Icon, Sizable as _, WindowExt as _,
 };
 use gpui_kit::{
@@ -54,11 +54,11 @@ impl FileTransferView {
             .into_owned();
 
         let local_path_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("输入本地目录路径后回车..."));
+            cx.new(|cx| InputState::new(window, cx).placeholder("输入本地目录路径后回车…"));
         let remote_path_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("远端路径（留空显示磁盘）..."));
+            cx.new(|cx| InputState::new(window, cx).placeholder("远端路径（留空显示磁盘）…"));
         let new_folder_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("新建远端文件夹名称..."));
+            cx.new(|cx| InputState::new(window, cx).placeholder("新建远端文件夹名称…"));
 
         let sub_local = cx.subscribe_in(&local_path_input, window, |this, state, ev, window, cx| {
             if matches!(ev, InputEvent::PressEnter { .. }) {
@@ -243,55 +243,61 @@ impl FileTransferView {
             inp.set_value(String::new(), window, cx);
         });
     }
-}
 
-impl Render for FileTransferView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let border = cx.theme().border;
-        let bg = cx.theme().background;
-        let card_bg = cx.theme().secondary;
-        let fg = cx.theme().foreground;
-        let muted_fg = cx.theme().muted_foreground;
-        let accent_bg = cx.theme().accent;
-        let radius = cx.theme().radius;
+    #[inline(never)]
+    fn render_local_pane(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let t = m3(cx);
+        let mono_font = cx.theme().mono_font_family.clone();
 
-        v_flex()
-            .size_full()
+        m3_elevated_card(&t)
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .p_4()
             .gap_3()
-            .p_3()
-            .bg(bg)
-            .text_color(fg)
-            // Dual-pane browser
-            .child(
-                h_flex()
-                    .items_stretch()
-                    .flex_1()
-                    .min_h_0()
-                    .gap_3()
-                    // Left: Local pane
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
-                            .gap_2()
-                            .p_3()
-                            .bg(card_bg)
-                            .border_1()
-                            .border_color(border)
-                            .rounded(radius)
                             .child(
                                 h_flex()
                                     .justify_between()
+                                    .items_center()
                                     .gap_2()
-                                    .child(div().text_sm().font_semibold().child("本机文件"))
+                                    .child(
+                                        h_flex()
+                                            .gap_2p5()
+                                            .items_center()
+                                            .child(m3_icon_badge(
+                                                LucideIcon::HardDrive,
+                                                M3Tone::Primary,
+                                                &t,
+                                            ))
+                                            .child(
+                                                v_flex()
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_semibold()
+                                                            .child("本机文件"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(t.on_surface_variant)
+                                                            .child(format!(
+                                                                "{} 项 · 双击目录进入或双击文件上传",
+                                                                self.local_entries.len()
+                                                            )),
+                                                    ),
+                                            ),
+                                    )
                                     .child(
                                         h_flex()
                                             .gap_1()
+                                            .items_center()
                                             .child(
                                                 Button::new("ft-local-up")
                                                     .ghost()
                                                     .small()
+                                                    .rounded(t.shape_full)
+                                                    .accessibility_label("返回上级目录")
                                                     .icon(Icon::new(LucideIcon::ArrowUp))
                                                     .tooltip("上级目录")
                                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -303,10 +309,13 @@ impl Render for FileTransferView {
                                                 Button::new("ft-local-desktop")
                                                     .ghost()
                                                     .small()
+                                                    .rounded(t.shape_full)
                                                     .label("桌面")
                                                     .on_click(cx.listener(|this, _, window, cx| {
                                                         let d = dirs::desktop_dir()
-                                                            .unwrap_or_else(|| PathBuf::from("C:\\"))
+                                                            .unwrap_or_else(|| {
+                                                                PathBuf::from("C:\\")
+                                                            })
                                                             .to_string_lossy()
                                                             .into_owned();
                                                         this.load_local_dir(&d, window, cx);
@@ -316,6 +325,7 @@ impl Render for FileTransferView {
                                                 Button::new("ft-upload-btn")
                                                     .primary()
                                                     .small()
+                                                    .rounded(t.shape_full)
                                                     .icon(Icon::new(LucideIcon::Upload))
                                                     .label("上传")
                                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -325,6 +335,7 @@ impl Render for FileTransferView {
                                     ),
                             )
                             .child(Input::new(&self.local_path_input).small())
+                            .child(m3_divider(&t))
                             .child(
                                 v_flex()
                                     .id("ft-local-list")
@@ -332,9 +343,18 @@ impl Render for FileTransferView {
                                     .min_h_0()
                                     .gap_1()
                                     .overflow_y_scrollbar()
+                                    .when(self.local_entries.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .p_4()
+                                                .text_xs()
+                                                .text_color(t.on_surface_variant)
+                                                .child("当前本地目录为空"),
+                                        )
+                                    })
                                     .children(self.local_entries.iter().map(|entry| {
-                                        let is_sel =
-                                            self.selected_local.as_deref() == Some(&entry.full_path);
+                                        let is_sel = self.selected_local.as_deref()
+                                            == Some(&entry.full_path);
                                         let path_click = entry.full_path.clone();
                                         let is_dir = entry.is_dir;
                                         let size_str = if is_dir {
@@ -343,33 +363,58 @@ impl Render for FileTransferView {
                                             format_traffic_bytes(entry.size.max(0) as u64)
                                         };
                                         h_flex()
-                                            .id(SharedString::from(format!("loc:{}", entry.full_path)))
-                                            .px_2()
-                                            .py_1()
-                                            .gap_2()
-                                            .rounded(radius)
-                                            .when(is_sel, |el| el.bg(accent_bg))
-                                            .hover(|el| el.bg(accent_bg))
-                                            .on_click(cx.listener(move |this, ev: &gpui_kit::ClickEvent, window, cx| {
-                                                if ev.click_count() >= 2 {
-                                                    if is_dir {
-                                                        this.load_local_dir(&path_click, window, cx);
+                                            .id(SharedString::from(format!(
+                                                "loc:{}",
+                                                entry.full_path
+                                            )))
+                                            .px_3()
+                                            .py_1p5()
+                                            .gap_2p5()
+                                            .items_center()
+                                            .rounded(t.shape_sm)
+                                            .when(is_sel, |el| {
+                                                el.bg(t.secondary_container)
+                                                    .text_color(t.on_secondary_container)
+                                                    .font_medium()
+                                            })
+                                            .when(!is_sel, |el| {
+                                                el.hover(|h| h.bg(t.surface_container_high))
+                                            })
+                                            .on_click(cx.listener(
+                                                move |this, ev: &gpui_kit::ClickEvent, window, cx| {
+                                                    if ev.click_count() >= 2 {
+                                                        if is_dir {
+                                                            this.load_local_dir(
+                                                                &path_click,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        } else {
+                                                            this.selected_local =
+                                                                Some(path_click.clone());
+                                                            this.upload_selected(window, cx);
+                                                        }
                                                     } else {
-                                                        this.selected_local = Some(path_click.clone());
-                                                        this.upload_selected(window, cx);
+                                                        this.selected_local =
+                                                            Some(path_click.clone());
+                                                        cx.notify();
                                                     }
-                                                } else {
-                                                    this.selected_local = Some(path_click.clone());
-                                                    cx.notify();
-                                                }
-                                            }))
+                                                },
+                                            ))
                                             .child(
                                                 Icon::new(if is_dir {
                                                     LucideIcon::Folder
                                                 } else {
-                                                    LucideIcon::HardDrive
+                                                    LucideIcon::FileText
                                                 })
-                                                .small(),
+                                                .small()
+                                                .text_color(if is_sel {
+                                                    t.on_secondary_container
+                                                } else if is_dir {
+                                                    t.primary
+                                                } else {
+                                                    t.on_surface_variant
+                                                }),
                                             )
                                             .child(
                                                 div()
@@ -382,36 +427,73 @@ impl Render for FileTransferView {
                                             .child(
                                                 div()
                                                     .text_xs()
-                                                    .text_color(muted_fg)
+                                                    .font_family(mono_font.clone())
+                                                    .text_color(if is_sel {
+                                                        t.on_secondary_container
+                                                    } else {
+                                                        t.on_surface_variant
+                                                    })
                                                     .child(size_str),
                                             )
                                     })),
-                            ),
-                    )
-                    // Right: Remote pane
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
-                            .gap_2()
-                            .p_3()
-                            .bg(card_bg)
-                            .border_1()
-                            .border_color(border)
-                            .rounded(radius)
+                            )
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_remote_pane(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let t = m3(cx);
+        let mono_font = cx.theme().mono_font_family.clone();
+
+        m3_elevated_card(&t)
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .p_4()
+            .gap_3()
                             .child(
                                 h_flex()
                                     .justify_between()
+                                    .items_center()
                                     .gap_2()
-                                    .child(div().text_sm().font_semibold().child("远端文件"))
+                                    .child(
+                                        h_flex()
+                                            .gap_2p5()
+                                            .items_center()
+                                            .child(m3_icon_badge(
+                                                LucideIcon::Server,
+                                                M3Tone::Tertiary,
+                                                &t,
+                                            ))
+                                            .child(
+                                                v_flex()
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_semibold()
+                                                            .child("远端文件"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(t.on_surface_variant)
+                                                            .child(format!(
+                                                                "{} 项 · 双击目录进入或双击文件下载",
+                                                                self.remote_entries.len()
+                                                            )),
+                                                    ),
+                                            ),
+                                    )
                                     .child(
                                         h_flex()
                                             .gap_1()
+                                            .items_center()
                                             .child(
                                                 Button::new("ft-remote-up")
                                                     .ghost()
                                                     .small()
+                                                    .rounded(t.shape_full)
+                                                    .accessibility_label("远端上级目录")
                                                     .icon(Icon::new(LucideIcon::ArrowUp))
                                                     .tooltip("上级目录")
                                                     .on_click(cx.listener(|this, _, _, _| {
@@ -424,6 +506,8 @@ impl Render for FileTransferView {
                                                 Button::new("ft-remote-refresh")
                                                     .ghost()
                                                     .small()
+                                                    .rounded(t.shape_full)
+                                                    .accessibility_label("刷新远端目录")
                                                     .icon(Icon::new(LucideIcon::RefreshCw))
                                                     .tooltip("刷新远端目录")
                                                     .on_click(cx.listener(|this, _, _, _| {
@@ -436,6 +520,7 @@ impl Render for FileTransferView {
                                                 Button::new("ft-download-btn")
                                                     .primary()
                                                     .small()
+                                                    .rounded(t.shape_full)
                                                     .icon(Icon::new(LucideIcon::Download))
                                                     .label("下载")
                                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -447,7 +532,8 @@ impl Render for FileTransferView {
                             .child(Input::new(&self.remote_path_input).small())
                             .child(
                                 h_flex()
-                                    .gap_1()
+                                    .gap_2()
+                                    .items_center()
                                     .child(
                                         div()
                                             .flex_1()
@@ -455,7 +541,9 @@ impl Render for FileTransferView {
                                     )
                                     .child(
                                         Button::new("ft-mkdir-btn")
+                                            .secondary()
                                             .small()
+                                            .rounded(t.shape_full)
                                             .icon(Icon::new(LucideIcon::FolderPlus))
                                             .label("新建")
                                             .on_click(cx.listener(|this, _, window, cx| {
@@ -463,6 +551,7 @@ impl Render for FileTransferView {
                                             })),
                                     ),
                             )
+                            .child(m3_divider(&t))
                             .child(
                                 v_flex()
                                     .id("ft-remote-list")
@@ -470,6 +559,15 @@ impl Render for FileTransferView {
                                     .min_h_0()
                                     .gap_1()
                                     .overflow_y_scrollbar()
+                                    .when(self.remote_entries.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .p_4()
+                                                .text_xs()
+                                                .text_color(t.on_surface_variant)
+                                                .child("暂无远端目录条目或正在加载…"),
+                                        )
+                                    })
                                     .children(self.remote_entries.iter().map(|entry| {
                                         let is_sel = self.selected_remote.as_deref()
                                             == Some(&entry.full_path);
@@ -481,33 +579,56 @@ impl Render for FileTransferView {
                                             format_traffic_bytes(entry.size.max(0) as u64)
                                         };
                                         h_flex()
-                                            .id(SharedString::from(format!("rem:{}", entry.full_path)))
-                                            .px_2()
-                                            .py_1()
-                                            .gap_2()
-                                            .rounded(radius)
-                                            .when(is_sel, |el| el.bg(accent_bg))
-                                            .hover(|el| el.bg(accent_bg))
-                                            .on_click(cx.listener(move |this, ev: &gpui_kit::ClickEvent, window, cx| {
-                                                if ev.click_count() >= 2 {
-                                                    if is_dir {
-                                                        this.session.request_remote_list(path_click.clone());
+                                            .id(SharedString::from(format!(
+                                                "rem:{}",
+                                                entry.full_path
+                                            )))
+                                            .px_3()
+                                            .py_1p5()
+                                            .gap_2p5()
+                                            .items_center()
+                                            .rounded(t.shape_sm)
+                                            .when(is_sel, |el| {
+                                                el.bg(t.secondary_container)
+                                                    .text_color(t.on_secondary_container)
+                                                    .font_medium()
+                                            })
+                                            .when(!is_sel, |el| {
+                                                el.hover(|h| h.bg(t.surface_container_high))
+                                            })
+                                            .on_click(cx.listener(
+                                                move |this, ev: &gpui_kit::ClickEvent, window, cx| {
+                                                    if ev.click_count() >= 2 {
+                                                        if is_dir {
+                                                            this.session.request_remote_list(
+                                                                path_click.clone(),
+                                                            );
+                                                        } else {
+                                                            this.selected_remote =
+                                                                Some(path_click.clone());
+                                                            this.download_selected(window, cx);
+                                                        }
                                                     } else {
-                                                        this.selected_remote = Some(path_click.clone());
-                                                        this.download_selected(window, cx);
+                                                        this.selected_remote =
+                                                            Some(path_click.clone());
+                                                        cx.notify();
                                                     }
-                                                } else {
-                                                    this.selected_remote = Some(path_click.clone());
-                                                    cx.notify();
-                                                }
-                                            }))
+                                                },
+                                            ))
                                             .child(
                                                 Icon::new(if is_dir {
                                                     LucideIcon::Folder
                                                 } else {
-                                                    LucideIcon::HardDrive
+                                                    LucideIcon::FileText
                                                 })
-                                                .small(),
+                                                .small()
+                                                .text_color(if is_sel {
+                                                    t.on_secondary_container
+                                                } else if is_dir {
+                                                    t.tertiary
+                                                } else {
+                                                    t.on_surface_variant
+                                                }),
                                             )
                                             .child(
                                                 div()
@@ -520,34 +641,54 @@ impl Render for FileTransferView {
                                             .child(
                                                 div()
                                                     .text_xs()
-                                                    .text_color(muted_fg)
+                                                    .font_family(mono_font.clone())
+                                                    .text_color(if is_sel {
+                                                        t.on_secondary_container
+                                                    } else {
+                                                        t.on_surface_variant
+                                                    })
                                                     .child(size_str),
                                             )
                                     })),
-                            ),
-                    ),
-            )
-            // Bottom: Transfer Queue
-            .child(
-                v_flex()
-                    .h_40()
-                    .gap_2()
-                    .p_3()
-                    .bg(card_bg)
-                    .border_1()
-                    .border_color(border)
-                    .rounded(radius)
+                            )
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_transfer_queue(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let t = m3(cx);
+        let mono_font = cx.theme().mono_font_family.clone();
+
+        m3_elevated_card(&t)
+            .h_40()
+            .p_4()
+            .gap_2p5()
                     .child(
                         h_flex()
                             .justify_between()
-                            .child(div().text_sm().font_semibold().child("传输队列"))
+                            .items_center()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(div().text_sm().font_semibold().child("传输队列"))
+                                    .when(!self.transfers.is_empty(), |el| {
+                                        el.child(m3_status_pill(
+                                            format!("{} 项", self.transfers.len()),
+                                            M3Tone::Neutral,
+                                            false,
+                                            &t,
+                                        ))
+                                    }),
+                            )
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(muted_fg)
-                                    .child("SHA-256 校验 · Bulk 队列自动限速不卡画面"),
+                                    .text_color(t.on_surface_variant)
+                                    .child("SHA-256 完整性校验 · Bulk 低优队列自动限速不阻塞画面"),
                             ),
                     )
+                    .child(m3_divider(&t))
                     .child(
                         v_flex()
                             .id("ft-transfer-queue")
@@ -558,48 +699,48 @@ impl Render for FileTransferView {
                             .when(self.transfers.is_empty(), |el| {
                                 el.child(
                                     div()
+                                        .py_2()
                                         .text_xs()
-                                        .text_color(muted_fg)
+                                        .text_color(t.on_surface_variant)
                                         .child("暂无进行中或已完成的传输任务"),
                                 )
                             })
-                            .children(self.transfers.iter().map(|t| {
-                                let pct = if t.total_bytes > 0 {
-                                    ((t.bytes_done as f64 / t.total_bytes as f64) * 100.0)
+                            .children(self.transfers.iter().map(|tr| {
+                                let pct = if tr.total_bytes > 0 {
+                                    ((tr.bytes_done as f64 / tr.total_bytes as f64) * 100.0)
                                         .clamp(0.0, 100.0) as f32
-                                } else if t.finished && t.ok {
+                                } else if tr.finished && tr.ok {
                                     100.0
                                 } else {
                                     0.0
                                 };
-                                let dir_tag = match t.direction {
-                                    TransferDirection::Upload => Tag::info().small().child("上传"),
-                                    TransferDirection::Download => {
-                                        Tag::primary().small().child("下载")
-                                    }
+                                let (dir_label, dir_tone) = match tr.direction {
+                                    TransferDirection::Upload => ("上传", M3Tone::Tertiary),
+                                    TransferDirection::Download => ("下载", M3Tone::Primary),
                                 };
-                                let status_str = if t.finished {
-                                    if t.ok {
+                                let status_str = if tr.finished {
+                                    if tr.ok {
                                         "已完成".to_string()
                                     } else {
-                                        format!("失败: {}", t.error)
+                                        format!("失败: {}", tr.error)
                                     }
                                 } else {
                                     format!("{pct:.0}%")
                                 };
-                                let tid = t.transfer_id;
+                                let tid = tr.transfer_id;
                                 h_flex()
                                     .id(("ft-item", tid))
-                                    .gap_2()
+                                    .gap_3()
                                     .items_center()
-                                    .child(dir_tag)
+                                    .child(m3_status_pill(dir_label, dir_tone, false, &t))
                                     .child(
                                         div()
                                             .flex_1()
                                             .min_w_0()
                                             .truncate()
                                             .text_xs()
-                                            .child(t.file_name.clone()),
+                                            .font_medium()
+                                            .child(tr.file_name.clone()),
                                     )
                                     .child(
                                         div().w_32().child(
@@ -610,14 +751,22 @@ impl Render for FileTransferView {
                                         div()
                                             .w_24()
                                             .text_xs()
-                                            .text_color(muted_fg)
+                                            .font_family(mono_font.clone())
+                                            .text_color(if tr.finished && !tr.ok {
+                                                t.error
+                                            } else if tr.finished && tr.ok {
+                                                t.success
+                                            } else {
+                                                t.on_surface_variant
+                                            })
                                             .child(status_str),
                                     )
-                                    .when(!t.finished, |el| {
+                                    .when(!tr.finished, |el| {
                                         el.child(
                                             Button::new(("ft-cancel", tid))
                                                 .ghost()
                                                 .xsmall()
+                                                .rounded(t.shape_full)
                                                 .label("取消")
                                                 .on_click(cx.listener(move |this, _, _, _| {
                                                     this.session.cancel_transfer(tid);
@@ -625,7 +774,29 @@ impl Render for FileTransferView {
                                         )
                                     })
                             })),
-                    ),
+                    )
+            .into_any_element()
+    }
+}
+
+impl Render for FileTransferView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = m3(cx);
+        v_flex()
+            .size_full()
+            .gap_4()
+            .p_4()
+            .bg(t.surface)
+            .text_color(t.on_surface)
+            .child(
+                h_flex()
+                    .items_stretch()
+                    .flex_1()
+                    .min_h_0()
+                    .gap_4()
+                    .child(self.render_local_pane(cx))
+                    .child(self.render_remote_pane(cx)),
             )
+            .child(self.render_transfer_queue(cx))
     }
 }

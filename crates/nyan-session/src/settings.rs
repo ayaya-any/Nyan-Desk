@@ -30,6 +30,44 @@ pub enum ThemePreference {
     Dark,
 }
 
+/// Material Design 3 (Material You) dynamic color seed shared across the Nyan-Desk ecosystem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeSeed {
+    #[default]
+    Ocean,
+    Violet,
+    Emerald,
+    Rose,
+}
+
+impl ThemeSeed {
+    pub const ALL: [ThemeSeed; 4] = [
+        ThemeSeed::Ocean,
+        ThemeSeed::Violet,
+        ThemeSeed::Emerald,
+        ThemeSeed::Rose,
+    ];
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            ThemeSeed::Ocean => "海洋蓝",
+            ThemeSeed::Violet => "喵紫",
+            ThemeSeed::Emerald => "翠青",
+            ThemeSeed::Rose => "珊瑚粉",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            ThemeSeed::Ocean => ThemeSeed::Violet,
+            ThemeSeed::Violet => ThemeSeed::Emerald,
+            ThemeSeed::Emerald => ThemeSeed::Rose,
+            ThemeSeed::Rose => ThemeSeed::Ocean,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CapturePreference {
@@ -98,6 +136,7 @@ pub struct SettingsData {
     pub lan_discovery_enabled: bool,
 
     pub theme: ThemePreference,
+    pub theme_seed: ThemeSeed,
 
     // Relay & NAT traversal service (Nyan-Desk-Service)
     pub service_enabled: bool,
@@ -148,6 +187,7 @@ impl Default for SettingsData {
             clipboard_sync_enabled: true,
             lan_discovery_enabled: true,
             theme: ThemePreference::System,
+            theme_seed: ThemeSeed::Ocean,
             service_enabled: false,
             service_host: String::new(),
             service_signal_port: DEFAULT_SIGNAL_PORT,

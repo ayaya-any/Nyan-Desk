@@ -1,10 +1,10 @@
 //! Application-wide background services (Tokio runtime, AppSettings, HostServer, LanDiscovery, Rendezvous).
 
-use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{App, Global, Window, WindowAppearance};
+use crate::m3_theme::apply_m3_theme;
+use gpui_kit::{App, Global, Window};
 use nyan_session::{
     AppSettings, ApprovalRequest, LanDiscovery, RemoteHostServer, RendezvousClient,
-    ThemePreference,
+    ThemePreference, ThemeSeed,
 };
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -76,21 +76,14 @@ impl AppServices {
     }
 }
 
-/// Applies the user's light/dark/system theme choice cleanly through `Theme::change`.
+/// Applies the user's Material Design 3 light/dark/system mode and dynamic color seed.
 pub fn apply_theme_preference(
     pref: ThemePreference,
+    seed: ThemeSeed,
     window: Option<&mut Window>,
     cx: &mut App,
 ) {
-    let mode = match pref {
-        ThemePreference::Light => ThemeMode::Light,
-        ThemePreference::Dark => ThemeMode::Dark,
-        ThemePreference::System => match cx.window_appearance() {
-            WindowAppearance::Dark | WindowAppearance::VibrantDark => ThemeMode::Dark,
-            _ => ThemeMode::Light,
-        },
-    };
-    Theme::change(mode, window, cx);
+    apply_m3_theme(pref, seed, window, cx);
 }
 
 pub fn format_traffic_bytes(bytes: u64) -> String {

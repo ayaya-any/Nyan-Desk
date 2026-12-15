@@ -19,7 +19,9 @@ fn main() {
     let _timer_guard = HighResTimerGuard::new();
 
     let services = AppServices::start_default();
-    let initial_theme = services.settings.snapshot().theme;
+    let initial_snap = services.settings.snapshot();
+    let initial_theme = initial_snap.theme;
+    let initial_seed = initial_snap.theme_seed;
     let tray = AppTray::try_create();
 
     gpui_kit::application()
@@ -27,15 +29,15 @@ fn main() {
         .run(move |cx| {
             gpui_kit::init(cx);
             cx.set_global(services);
-            apply_theme_preference(initial_theme, None, cx);
+            apply_theme_preference(initial_theme, initial_seed, None, cx);
 
             let mut opts = TitleBar::window_options();
             opts.window_bounds = Some(WindowBounds::Windowed(Bounds::centered(
                 None,
-                size(px(1120.), px(740.)),
+                size(px(1180.), px(760.)),
                 cx,
             )));
-            opts.window_min_size = Some(size(px(860.), px(600.)));
+            opts.window_min_size = Some(size(px(880.), px(620.)));
 
             gpui_kit::open_window(opts, cx, |window, cx| {
                 cx.new(|cx| MainWindow::new(window, cx))
@@ -49,7 +51,7 @@ fn main() {
                         .timer(Duration::from_millis(200))
                         .await;
                     if let Some(action) = tray_icon.poll_menu_event() {
-                        let _ = cx.update(|cx| match action {
+                        cx.update(|cx| match action {
                             TrayAction::ShowMainWindow => {
                                 cx.activate(true);
                             }
