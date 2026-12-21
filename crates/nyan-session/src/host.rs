@@ -1510,7 +1510,7 @@ async fn run_host_client_session(
                     }
                     MsgType::FileTransferComplete => {
                         if perms.allow_file_transfer {
-                            file_mgr.handle_complete(&frame.payload);
+                            file_mgr.handle_complete(&frame.payload, &writer);
                         }
                     }
                     MsgType::FileTransferCancel => {

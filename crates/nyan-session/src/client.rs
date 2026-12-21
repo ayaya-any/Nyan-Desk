@@ -1322,7 +1322,7 @@ async fn run_client_session(
                         file_mgr.handle_chunk(&frame.payload, &writer);
                     }
                     MsgType::FileTransferComplete => {
-                        file_mgr.handle_complete(&frame.payload);
+                        file_mgr.handle_complete(&frame.payload, &writer);
                     }
                     MsgType::FileTransferCancel => {
                         file_mgr.handle_cancel(&frame.payload);

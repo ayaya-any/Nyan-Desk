@@ -981,9 +981,13 @@ async fn run_rendezvous_actor(
                             let _ = send_signal_msg(stream.as_mut(), &ClientSignal::ListAccountPeers).await;
                         }
                         Some(RendezvousCmd::ConnectDevice { target_device_id, prefer_p2p, reply }) => {
+                            let norm_target: String = target_device_id
+                                .chars()
+                                .filter(|c| c.is_ascii_alphanumeric())
+                                .collect();
                             let snap = settings.snapshot();
                             let req = ClientSignal::ConnectRequest {
-                                target_device_id: target_device_id.clone(),
+                                target_device_id: norm_target.clone(),
                                 client_name: snap.host_name,
                                 local_ips: local_ip_addresses(),
                                 udp_local_port: warm_udp.as_ref().map(|u| u.local_addr().port()).unwrap_or(0),
@@ -992,7 +996,7 @@ async fn run_rendezvous_actor(
                                 prefer_p2p,
                             };
                             if send_signal_msg(stream.as_mut(), &req).await.is_ok() {
-                                pending_connects.insert(target_device_id, reply);
+                                pending_connects.insert(norm_target, reply);
                             } else {
                                 let _ = reply.send(Err("发送跨网连接请求失败".to_string()));
                                 reconnect_now = true;
@@ -1053,11 +1057,33 @@ async fn run_rendezvous_actor(
                             ..
                         } => {
                             if ok {
+                                let stun_ports_changed = (ack_sp > 0 && ack_sp != stun_primary_port)
+                                    || (ack_ss > 0 && ack_ss != stun_secondary_port);
                                 if ack_sp > 0 {
                                     stun_primary_port = ack_sp;
                                 }
                                 if ack_ss > 0 {
                                     stun_secondary_port = ack_ss;
+                                }
+                                if stun_ports_changed {
+                                    if let Some(ref u) = warm_udp {
+                                        let refreshed = probe_stun_nat(
+                                            u,
+                                            server_peer_addr.ip(),
+                                            stun_primary_port,
+                                            stun_secondary_port,
+                                            stun_tertiary_port,
+                                            stun_alt_ip.as_deref(),
+                                        )
+                                        .await;
+                                        if refreshed.probes_succeeded > 0 {
+                                            nat_probe = refreshed;
+                                            public_udp_addr = nat_probe
+                                                .public_udp_addr
+                                                .map(format_sockaddr_string);
+                                            nat_type = nat_probe.nat_type;
+                                        }
+                                    }
                                 }
                                 observed_ip_str = observed_ip.clone();
                                 let snap = settings.snapshot();
@@ -1485,6 +1511,45 @@ async fn run_rendezvous_actor(
                                         }
                                     }
                                 });
+                            }
+
+                            // Refresh STUN mapping for the newly re-armed warm_udp socket (after
+                            // spawning the active session's punch/relay tasks) so subsequent
+                            // connections never advertise the previous socket's stale STUN port.
+                            public_udp_addr = None;
+                            if let Some(ref u) = warm_udp {
+                                let refreshed = probe_stun_detailed(
+                                    u.socket(),
+                                    &build_stun_targets(
+                                        server_peer_addr.ip(),
+                                        stun_primary_port,
+                                        stun_secondary_port,
+                                        stun_tertiary_port,
+                                        stun_alt_ip.as_deref(),
+                                    ),
+                                    Duration::from_millis(400),
+                                )
+                                .await;
+                                if refreshed.probes_succeeded > 0 {
+                                    nat_probe = refreshed;
+                                    public_udp_addr =
+                                        nat_probe.public_udp_addr.map(format_sockaddr_string);
+                                    nat_type = nat_probe.nat_type;
+                                    let snap = settings.snapshot();
+                                    let hb = ClientSignal::Heartbeat {
+                                        host_enabled: snap.host_enabled,
+                                        udp_local_port: u.local_addr().port(),
+                                        public_udp_addr: upnp_mapped_addr
+                                            .clone()
+                                            .or_else(|| public_udp_addr.clone()),
+                                        nat_type: if upnp_mapped_addr.is_some() {
+                                            NatType::OpenOrCone
+                                        } else {
+                                            nat_type
+                                        },
+                                    };
+                                    let _ = send_signal_msg(stream.as_mut(), &hb).await;
+                                }
                             }
                         }
                         ServerSignal::AccountPeersUpdated { peers } => {
