@@ -228,19 +228,31 @@ impl ClipboardBridge {
         if seq == self.last_seq {
             return None;
         }
-        self.last_seq = seq;
-        let text = Self::get_text()?;
-        if text == self.last_set_text || text.is_empty() {
-            return None;
+        // Only advance last_seq once OpenClipboard succeeds so a transient clipboard lock
+        // never permanently drops a copy event; if the new clipboard holds non-text (e.g. an
+        // image/file), clear last_set_text so pushing the previous text again is not skipped.
+        match Self::try_get_text() {
+            Ok(Some(text)) => {
+                self.last_seq = seq;
+                if text == self.last_set_text || text.is_empty() {
+                    return None;
+                }
+                self.last_set_text = text.clone();
+                Some(text)
+            }
+            Ok(None) => {
+                self.last_seq = seq;
+                self.last_set_text.clear();
+                None
+            }
+            Err(()) => None,
         }
-        self.last_set_text = text.clone();
-        Some(text)
     }
 
-    pub fn get_text() -> Option<String> {
+    fn try_get_text() -> Result<Option<String>, ()> {
         unsafe {
             if OpenClipboard(None).is_err() {
-                return None;
+                return Err(());
             }
             let result = (|| {
                 let handle = GetClipboardData(CF_UNICODETEXT).ok()?;
@@ -259,8 +271,12 @@ impl ClipboardBridge {
                 Some(s)
             })();
             let _ = CloseClipboard();
-            result
+            Ok(result)
         }
+    }
+
+    pub fn get_text() -> Option<String> {
+        Self::try_get_text().ok().flatten()
     }
 
     pub fn set_text(&mut self, text: &str) -> bool {

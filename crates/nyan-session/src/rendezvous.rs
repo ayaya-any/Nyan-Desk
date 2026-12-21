@@ -8,9 +8,9 @@ use crate::lan::local_ip_addresses;
 use crate::settings::AppSettings;
 use nyan_crypto::{format_sha256_fingerprint, normalize_fingerprint};
 use nyan_transport::{
-    parse_udp_endpoint, probe_stun_detailed, punch_with_plan, tcp_simultaneous_punch,
-    try_map_router_port, NatProbeResult, PreparedUdpSocket, PunchPlan, ReliableUdpChannel,
-    TrickleCandidateUpdate, DEFAULT_BIRTHDAY_SOCKETS_DESKTOP,
+    adapt_target_addr, parse_udp_endpoint, probe_stun_detailed, punch_with_plan,
+    tcp_simultaneous_punch, try_map_router_port, NatProbeResult, PreparedUdpSocket, PunchPlan,
+    ReliableUdpChannel, TrickleCandidateUpdate, DEFAULT_BIRTHDAY_SOCKETS_DESKTOP,
     DEFAULT_BIRTHDAY_SPRAY_PORTS_DESKTOP, DEFAULT_PORT_PREDICT_WINDOW,
 };
 use nyan_wire::{
@@ -258,6 +258,7 @@ impl RendezvousClient {
 #[derive(Debug)]
 struct FingerprintCertVerifier {
     pinned_sha256: String,
+    provider: Arc<rustls::crypto::CryptoProvider>,
 }
 
 impl ServerCertVerifier for FingerprintCertVerifier {
@@ -283,32 +284,36 @@ impl ServerCertVerifier for FingerprintCertVerifier {
 
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
     }
 
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![
-            SignatureScheme::ECDSA_NISTP256_SHA256,
-            SignatureScheme::ECDSA_NISTP384_SHA384,
-            SignatureScheme::ED25519,
-            SignatureScheme::RSA_PSS_SHA256,
-            SignatureScheme::RSA_PSS_SHA384,
-            SignatureScheme::RSA_PSS_SHA512,
-            SignatureScheme::RSA_PKCS1_SHA256,
-        ]
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
     }
 }
 
@@ -332,11 +337,12 @@ async fn dial_signal_stream(
         return Ok((Box::new(tcp), peer_addr));
     }
 
-    let verifier = Arc::new(FingerprintCertVerifier {
-        pinned_sha256: normalize_fingerprint(pinned_fp),
-    });
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = Arc::new(FingerprintCertVerifier {
+        pinned_sha256: normalize_fingerprint(pinned_fp),
+        provider: provider.clone(),
+    });
     let tls_cfg = ClientConfig::builder_with_provider(provider)
     .with_safe_default_protocol_versions()
     .map_err(|e| format!("TLS config error: {e}"))?
@@ -451,11 +457,26 @@ fn format_nat_status_label(probe: &NatProbeResult, upnp_addr: &Option<String>) -
     }
 }
 
+fn local_global_ipv6_udp_addr(udp_port: u16) -> Option<String> {
+    if udp_port == 0 {
+        return None;
+    }
+    local_ip_addresses().into_iter().find_map(|ip| {
+        if let Ok(IpAddr::V6(v6)) = ip.parse::<IpAddr>() {
+            if (v6.segments()[0] & 0xe000) == 0x2000 {
+                return Some(format!("[{v6}]:{udp_port}"));
+            }
+        }
+        None
+    })
+}
+
 fn build_nat_capabilities_signal(
     probe: &NatProbeResult,
     upnp_addr: &Option<String>,
     observed_ip: &str,
     observed_tcp_port: u16,
+    local_udp_port: u16,
 ) -> ClientSignal {
     let public_tcp_addr = if !observed_ip.is_empty() && observed_tcp_port > 0 {
         if observed_ip.contains(':') {
@@ -466,11 +487,15 @@ fn build_nat_capabilities_signal(
     } else {
         None
     };
+    let public_udp_v6_addr = probe
+        .public_udp_v6_addr
+        .map(format_sockaddr_string)
+        .or_else(|| local_global_ipv6_udp_addr(local_udp_port));
     ClientSignal::NatCapabilities {
         nat_port_delta: probe.port_delta,
         nat_port_random: probe.port_random,
         upnp_mapped_addr: upnp_addr.clone(),
-        public_udp_v6_addr: probe.public_udp_v6_addr.map(format_sockaddr_string),
+        public_udp_v6_addr,
         public_tcp_addr,
         rtt_ms: probe.rtt_ms,
         supports_parallel_relay: true,
@@ -517,7 +542,10 @@ async fn execute_nat_punch_plan(
         let fresh_pub = upnp_mapped_addr
             .clone()
             .or_else(|| fresh_probe.public_udp_addr.map(format_sockaddr_string));
-        let fresh_v6 = fresh_probe.public_udp_v6_addr.map(format_sockaddr_string);
+        let fresh_v6 = fresh_probe
+            .public_udp_v6_addr
+            .map(format_sockaddr_string)
+            .or_else(|| local_global_ipv6_udp_addr(local_udp_port));
         let local_addrs: Vec<String> = local_ip_addresses()
             .into_iter()
             .map(|ip| {
@@ -546,16 +574,12 @@ async fn execute_nat_punch_plan(
         .filter_map(|s| parse_udp_endpoint(s))
         .collect();
 
+    // Only include peer_public_tcp_addr for NYTP simultaneous open; peer_local_tcp_addrs points
+    // at Host's NyanWire v2 listener (19527) which does not speak the 36-byte NYTP handshake.
+    let _ = peer_local_tcp_addrs;
     let mut parsed_tcp_cands: Vec<SocketAddr> = Vec::new();
     if let Some(a) = peer_public_tcp_addr.as_deref().and_then(parse_udp_endpoint) {
         parsed_tcp_cands.push(a);
-    }
-    for s in &peer_local_tcp_addrs {
-        if let Some(a) = parse_udp_endpoint(s) {
-            if !parsed_tcp_cands.contains(&a) {
-                parsed_tcp_cands.push(a);
-            }
-        }
     }
 
     let local_eff_nat = if upnp_mapped_addr.is_some() {
@@ -714,7 +738,9 @@ async fn run_rendezvous_actor(
     let mut active_trickle_txs: HashMap<String, mpsc::UnboundedSender<TrickleCandidateUpdate>> =
         HashMap::new();
     let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<ClientSignal>();
-    let (upnp_tx, mut upnp_rx) = mpsc::unbounded_channel::<Option<String>>();
+    let (upnp_tx, mut upnp_rx) = mpsc::unbounded_channel::<(u16, Option<String>)>();
+    let (stun_refresh_tx, mut stun_refresh_rx) =
+        mpsc::unbounded_channel::<(PreparedUdpSocket, NatProbeResult)>();
 
     loop {
         let cfg = settings.snapshot();
@@ -811,8 +837,15 @@ async fn run_rendezvous_actor(
                     cmd = cmd_rx.recv() => {
                         match cmd {
                             Some(RendezvousCmd::Stop) | None => return,
+                            Some(RendezvousCmd::Reconfigure) => {}
+                            Some(RendezvousCmd::LogoutAccount) => {
+                                settings.clear_service_account_session();
+                            }
                             Some(RendezvousCmd::LoginAccount { username, password, reply }) => {
                                 pending_logins.push((username, password, reply));
+                            }
+                            Some(RendezvousCmd::ConnectDevice { reply, .. }) => {
+                                let _ = reply.send(Err("信令服务器离线，请稍后重试".to_string()));
                             }
                             _ => {}
                         }
@@ -860,7 +893,7 @@ async fn run_rendezvous_actor(
                 let mapped = try_map_router_port(lport, false, 3600, Duration::from_millis(1400))
                     .await
                     .map(|r| format_sockaddr_string(r.external_addr));
-                let _ = tx_u.send(mapped);
+                let _ = tx_u.send((lport, mapped));
             });
         }
 
@@ -902,7 +935,9 @@ async fn run_rendezvous_actor(
                             if let Some(ref u) = warm_udp {
                                 let keep_pkt = build_stun_probe_packet(0x4B45_4550_0000_0000 | hb_counter as u64);
                                 let target = SocketAddr::new(server_peer_addr.ip(), stun_primary_port);
-                                let _ = u.socket().send_to(&keep_pkt, target).await;
+                                if let Some(adapted) = adapt_target_addr(u.local_addr().is_ipv6(), target) {
+                                    let _ = u.socket().send_to(&keep_pkt, adapted).await;
+                                }
                             }
                         }
                         let snap = settings.snapshot();
@@ -917,27 +952,73 @@ async fn run_rendezvous_actor(
                         }
                     }
                 }
-                Some(mapped_opt) = upnp_rx.recv() => {
-                    if let Some(mapped) = mapped_opt {
-                        tracing::info!(addr = %mapped, "Active router port mapping (UPnP/NAT-PMP/PCP) succeeded");
-                        upnp_mapped_addr = Some(mapped);
-                        if status_out.read().registered {
-                            let cap_sig = build_nat_capabilities_signal(
-                                &nat_probe,
-                                &upnp_mapped_addr,
-                                &observed_ip_str,
-                                observed_tcp_port,
-                            );
-                            let _ = send_signal_msg(stream.as_mut(), &cap_sig).await;
-                            let snap = settings.snapshot();
-                            let mut st = status_out.write();
-                            st.nat_type = NatType::OpenOrCone;
-                            st.status_text = format!(
-                                "已上线{} · {}",
-                                if snap.service_use_tls { " (TLS)" } else { "" },
-                                format_nat_status_label(&nat_probe, &upnp_mapped_addr)
-                            );
+                Some((mapped_port, mapped_opt)) = upnp_rx.recv() => {
+                    let cur_port = warm_udp.as_ref().map(|u| u.local_addr().port()).unwrap_or(0);
+                    if mapped_port == cur_port {
+                        if let Some(mapped) = mapped_opt {
+                            tracing::info!(addr = %mapped, port = mapped_port, "Active router port mapping (UPnP/NAT-PMP/PCP) succeeded");
+                            upnp_mapped_addr = Some(mapped);
+                            if status_out.read().registered {
+                                let cap_sig = build_nat_capabilities_signal(
+                                    &nat_probe,
+                                    &upnp_mapped_addr,
+                                    &observed_ip_str,
+                                    observed_tcp_port,
+                                    cur_port,
+                                );
+                                let _ = send_signal_msg(stream.as_mut(), &cap_sig).await;
+                                let snap = settings.snapshot();
+                                let mut st = status_out.write();
+                                st.nat_type = NatType::OpenOrCone;
+                                st.status_text = format!(
+                                    "已上线{} · {}",
+                                    if snap.service_use_tls { " (TLS)" } else { "" },
+                                    format_nat_status_label(&nat_probe, &upnp_mapped_addr)
+                                );
+                            }
                         }
+                    }
+                }
+                Some((fresh_warm, refreshed_probe)) = stun_refresh_rx.recv() => {
+                    let cur_port = fresh_warm.local_addr().port();
+                    warm_udp = Some(fresh_warm);
+                    upnp_mapped_addr = None;
+                    {
+                        let tx_u = upnp_tx.clone();
+                        tokio::spawn(async move {
+                            let mapped = try_map_router_port(
+                                cur_port,
+                                false,
+                                3600,
+                                Duration::from_millis(1200),
+                            )
+                            .await
+                            .map(|r| format_sockaddr_string(r.external_addr));
+                            let _ = tx_u.send((cur_port, mapped));
+                        });
+                    }
+                    if refreshed_probe.probes_succeeded > 0 {
+                        nat_probe = refreshed_probe;
+                        public_udp_addr = nat_probe.public_udp_addr.map(format_sockaddr_string);
+                        nat_type = nat_probe.nat_type;
+                    }
+                    if status_out.read().registered {
+                        let snap = settings.snapshot();
+                        let hb = ClientSignal::Heartbeat {
+                            host_enabled: snap.host_enabled,
+                            udp_local_port: cur_port,
+                            public_udp_addr: public_udp_addr.clone(),
+                            nat_type,
+                        };
+                        let _ = send_signal_msg(stream.as_mut(), &hb).await;
+                        let cap_sig = build_nat_capabilities_signal(
+                            &nat_probe,
+                            &upnp_mapped_addr,
+                            &observed_ip_str,
+                            observed_tcp_port,
+                            cur_port,
+                        );
+                        let _ = send_signal_msg(stream.as_mut(), &cap_sig).await;
                     }
                 }
                 Some(sig) = internal_rx.recv() => {
@@ -961,9 +1042,12 @@ async fn run_rendezvous_actor(
                                     message: "已被新的登录请求取代".to_string(),
                                 });
                             }
-                            let msg = ClientSignal::AccountLogin { username, password };
+                            let msg = ClientSignal::AccountLogin {
+                                username: username.clone(),
+                                password: password.clone(),
+                            };
                             if send_signal_msg(stream.as_mut(), &msg).await.is_err() {
-                                pending_logins.push(("".into(), "".into(), reply));
+                                pending_logins.push((username, password, reply));
                                 reconnect_now = true;
                             } else {
                                 active_login_reply = Some(reply);
@@ -1103,11 +1187,13 @@ async fn run_rendezvous_actor(
                                     account_peers,
                                 };
                                 // Advertise extended NAT traversal capabilities -> server replies StunEndpoints
+                                let cur_port = warm_udp.as_ref().map(|u| u.local_addr().port()).unwrap_or(0);
                                 let cap_sig = build_nat_capabilities_signal(
                                     &nat_probe,
                                     &upnp_mapped_addr,
                                     &observed_ip_str,
                                     observed_tcp_port,
+                                    cur_port,
                                 );
                                 let _ = send_signal_msg(stream.as_mut(), &cap_sig).await;
                             } else {
@@ -1121,7 +1207,12 @@ async fn run_rendezvous_actor(
                                     observed_ip,
                                     account_peers: Vec::new(),
                                 };
-                                reconnect_now = true;
+                                if account_invalid {
+                                    reconnect_now = true;
+                                } else {
+                                    // Break without reconnect_now so the 3s backoff prevents reconnect flood
+                                    break;
+                                }
                             }
                         }
                         ServerSignal::StunEndpoints {
@@ -1129,9 +1220,11 @@ async fn run_rendezvous_actor(
                             stun_alt_ip: alt_ip,
                             observed_tcp_port: tcp_port,
                         } => {
+                            let prev_tcp_port = observed_tcp_port;
                             stun_tertiary_port = t_port;
                             stun_alt_ip = alt_ip;
                             observed_tcp_port = tcp_port;
+                            let mut sent_caps = false;
                             if !did_tri_stun && (stun_tertiary_port > 0 || stun_alt_ip.is_some()) {
                                 did_tri_stun = true;
                                 if let Some(ref u) = warm_udp {
@@ -1154,8 +1247,10 @@ async fn run_rendezvous_actor(
                                             &upnp_mapped_addr,
                                             &observed_ip_str,
                                             observed_tcp_port,
+                                            u.local_addr().port(),
                                         );
                                         let _ = send_signal_msg(stream.as_mut(), &cap_sig).await;
+                                        sent_caps = true;
                                         let snap = settings.snapshot();
                                         let hb = ClientSignal::Heartbeat {
                                             host_enabled: snap.host_enabled,
@@ -1183,6 +1278,17 @@ async fn run_rendezvous_actor(
                                         );
                                     }
                                 }
+                            }
+                            if !sent_caps && observed_tcp_port > 0 && observed_tcp_port != prev_tcp_port {
+                                let cur_port = warm_udp.as_ref().map(|u| u.local_addr().port()).unwrap_or(0);
+                                let cap_sig = build_nat_capabilities_signal(
+                                    &nat_probe,
+                                    &upnp_mapped_addr,
+                                    &observed_ip_str,
+                                    observed_tcp_port,
+                                    cur_port,
+                                );
+                                let _ = send_signal_msg(stream.as_mut(), &cap_sig).await;
                             }
                         }
                         ServerSignal::PeerFreshCandidates {
@@ -1245,24 +1351,23 @@ async fn run_rendezvous_actor(
                                 stun_alt_ip.as_deref(),
                             );
 
-                            // Immediately re-arm a fresh warm UDP socket for subsequent sessions
-                            warm_udp = PreparedUdpSocket::bind(true)
-                                .or_else(|_| PreparedUdpSocket::bind(false))
-                                .ok();
+                            // Re-arm a fresh warm UDP socket asynchronously off the actor loop so
+                            // active Trickle FreshCandidates/PeerFreshCandidates are never delayed.
                             upnp_mapped_addr = None;
-                            if let Some(ref u) = warm_udp {
-                                let lport = u.local_addr().port();
-                                let tx_u = upnp_tx.clone();
+                            public_udp_addr = None;
+                            if let Ok(fresh_warm) = PreparedUdpSocket::bind(true)
+                                .or_else(|_| PreparedUdpSocket::bind(false))
+                            {
+                                let targets = stun_targets.clone();
+                                let tx_r = stun_refresh_tx.clone();
                                 tokio::spawn(async move {
-                                    let mapped = try_map_router_port(
-                                        lport,
-                                        false,
-                                        3600,
-                                        Duration::from_millis(1200),
+                                    let refreshed = probe_stun_detailed(
+                                        fresh_warm.socket(),
+                                        &targets,
+                                        Duration::from_millis(400),
                                     )
-                                    .await
-                                    .map(|r| format_sockaddr_string(r.external_addr));
-                                    let _ = tx_u.send(mapped);
+                                    .await;
+                                    let _ = tx_r.send((fresh_warm, refreshed));
                                 });
                             }
 
@@ -1512,45 +1617,6 @@ async fn run_rendezvous_actor(
                                     }
                                 });
                             }
-
-                            // Refresh STUN mapping for the newly re-armed warm_udp socket (after
-                            // spawning the active session's punch/relay tasks) so subsequent
-                            // connections never advertise the previous socket's stale STUN port.
-                            public_udp_addr = None;
-                            if let Some(ref u) = warm_udp {
-                                let refreshed = probe_stun_detailed(
-                                    u.socket(),
-                                    &build_stun_targets(
-                                        server_peer_addr.ip(),
-                                        stun_primary_port,
-                                        stun_secondary_port,
-                                        stun_tertiary_port,
-                                        stun_alt_ip.as_deref(),
-                                    ),
-                                    Duration::from_millis(400),
-                                )
-                                .await;
-                                if refreshed.probes_succeeded > 0 {
-                                    nat_probe = refreshed;
-                                    public_udp_addr =
-                                        nat_probe.public_udp_addr.map(format_sockaddr_string);
-                                    nat_type = nat_probe.nat_type;
-                                    let snap = settings.snapshot();
-                                    let hb = ClientSignal::Heartbeat {
-                                        host_enabled: snap.host_enabled,
-                                        udp_local_port: u.local_addr().port(),
-                                        public_udp_addr: upnp_mapped_addr
-                                            .clone()
-                                            .or_else(|| public_udp_addr.clone()),
-                                        nat_type: if upnp_mapped_addr.is_some() {
-                                            NatType::OpenOrCone
-                                        } else {
-                                            nat_type
-                                        },
-                                    };
-                                    let _ = send_signal_msg(stream.as_mut(), &hb).await;
-                                }
-                            }
                         }
                         ServerSignal::AccountPeersUpdated { peers } => {
                             status_out.write().account_peers = peers;
@@ -1592,24 +1658,29 @@ async fn run_rendezvous_actor(
                                     .or_else(|_| PreparedUdpSocket::bind(false))
                                     .ok()
                             });
-                            // Immediately re-arm a fresh warm UDP socket for subsequent sessions
-                            warm_udp = PreparedUdpSocket::bind(true)
+                            // Re-arm a fresh warm UDP socket and refresh STUN off-loop
+                            upnp_mapped_addr = None;
+                            public_udp_addr = None;
+                            if let Ok(fresh_warm) = PreparedUdpSocket::bind(true)
                                 .or_else(|_| PreparedUdpSocket::bind(false))
-                                .ok();
-                            if let Some(u) = &warm_udp {
-                                let p = probe_stun_nat(
-                                    u,
+                            {
+                                let targets = build_stun_targets(
                                     server_peer_addr.ip(),
                                     stun_primary_port,
                                     stun_secondary_port,
                                     stun_tertiary_port,
                                     stun_alt_ip.as_deref(),
-                                )
-                                .await;
-                                nat_probe = p;
-                                public_udp_addr =
-                                    nat_probe.public_udp_addr.map(format_sockaddr_string);
-                                nat_type = nat_probe.nat_type;
+                                );
+                                let tx_r = stun_refresh_tx.clone();
+                                tokio::spawn(async move {
+                                    let refreshed = probe_stun_detailed(
+                                        fresh_warm.socket(),
+                                        &targets,
+                                        Duration::from_millis(450),
+                                    )
+                                    .await;
+                                    let _ = tx_r.send((fresh_warm, refreshed));
+                                });
                             }
 
                             let timeout = Duration::from_millis((punch_timeout_ms as u64).clamp(1500, 6000));
@@ -1740,7 +1811,20 @@ async fn run_rendezvous_actor(
             }
         }
 
-        // Connection dropped -> mark offline and retry shortly
+        // Connection dropped -> fail pending waiters immediately and retry shortly
+        if let Some(reply) = active_login_reply.take() {
+            let _ = reply.send(AccountLoginResponse {
+                ok: false,
+                username: String::new(),
+                display_name: String::new(),
+                session_token: String::new(),
+                message: "信令连接已断开，请重试".to_string(),
+            });
+        }
+        for (_, reply) in pending_connects.drain() {
+            let _ = reply.send(Err("信令连接已断开，请重试".to_string()));
+        }
+        active_client_tokens.clear();
         {
             let mut st = status_out.write();
             st.registered = false;
@@ -1750,8 +1834,19 @@ async fn run_rendezvous_actor(
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(3)) => {}
                 cmd = cmd_rx.recv() => {
-                    if matches!(cmd, Some(RendezvousCmd::Stop) | None) {
-                        return;
+                    match cmd {
+                        Some(RendezvousCmd::Stop) | None => return,
+                        Some(RendezvousCmd::Reconfigure) => {}
+                        Some(RendezvousCmd::LogoutAccount) => {
+                            settings.clear_service_account_session();
+                        }
+                        Some(RendezvousCmd::LoginAccount { username, password, reply }) => {
+                            pending_logins.push((username, password, reply));
+                        }
+                        Some(RendezvousCmd::ConnectDevice { reply, .. }) => {
+                            let _ = reply.send(Err("信令重连中，请稍后重试".to_string()));
+                        }
+                        _ => {}
                     }
                 }
             }

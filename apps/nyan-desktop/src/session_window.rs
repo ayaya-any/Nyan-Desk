@@ -27,16 +27,16 @@ use gpui_kit::component::{
 use gpui_kit::{
     actions, div, img, prelude::FluentBuilder as _, px, size, App, AppContext as _, Bounds,
     Context, Entity, FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyDownEvent,
-    KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
-    ParentElement as _, Render, ScrollDelta, ScrollEvent, SharedString, Styled as _,
-    StyledImage as _, Task, Window, WindowBounds,
+    KeyUpEvent, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ObjectFit, ParentElement as _, Render, ScrollDelta, ScrollEvent, SharedString,
+    Styled as _, StyledImage as _, Task, Window, WindowBounds,
 };
 use nyan_session::{
     ClientConnectionState, ClientTelemetrySnapshot, ConnectionTarget, NetworkQualityGrade,
     RemoteClientSession,
 };
 use nyan_wire::{
-    DynamicQualityMode, MouseAction, MouseEventMsg, QualityPreset, SessionConfigMsg,
+    DynamicQualityMode, KeyEventMsg, MouseAction, MouseEventMsg, QualityPreset, SessionConfigMsg,
     SpecialKeyAction, VideoCodecType,
 };
 use parking_lot::Mutex;
@@ -91,6 +91,10 @@ pub struct RemoteSessionWindow {
     show_file_panel: bool,
     file_view: Entity<FileTransferView>,
     last_move_sent: Instant,
+    last_norm_pos: (f64, f64),
+    held_mouse_mask: u8,
+    held_modifiers: Modifiers,
+    last_capslock: Option<bool>,
     _poll_task: Task<()>,
 }
 
@@ -187,6 +191,10 @@ impl RemoteSessionWindow {
             show_file_panel: false,
             file_view,
             last_move_sent: Instant::now() - Duration::from_secs(1),
+            last_norm_pos: (0.5, 0.5),
+            held_mouse_mask: 0,
+            held_modifiers: Modifiers::default(),
+            last_capslock: None,
             _poll_task: poll_task,
         }
     }
@@ -310,9 +318,32 @@ impl RemoteSessionWindow {
         if is_down {
             self.focus_handle.focus(window, cx);
         }
-        let Some((nx, ny)) = self.canvas_state.lock().window_pos_to_norm(pos) else {
-            return;
+        let btn_bit = match button {
+            MouseButton::Left => 1u8 << 0,
+            MouseButton::Right => 1u8 << 1,
+            MouseButton::Middle => 1u8 << 2,
+            MouseButton::Navigate(gpui_kit::NavigationDirection::Back) => 1u8 << 3,
+            MouseButton::Navigate(gpui_kit::NavigationDirection::Forward) => 1u8 << 4,
         };
+        let (nx, ny) = match self.canvas_state.lock().window_pos_to_norm(pos) {
+            Some(p) => {
+                self.last_norm_pos = p;
+                p
+            }
+            None => {
+                // Allow MouseUp outside the video canvas ONLY when releasing an already-held button
+                if !is_down && (self.held_mouse_mask & btn_bit) != 0 {
+                    self.last_norm_pos
+                } else {
+                    return;
+                }
+            }
+        };
+        if is_down {
+            self.held_mouse_mask |= btn_bit;
+        } else {
+            self.held_mouse_mask &= !btn_bit;
+        }
         let action = match (button, is_down) {
             (MouseButton::Left, true) => MouseAction::LeftDown,
             (MouseButton::Left, false) => MouseAction::LeftUp,
@@ -341,6 +372,25 @@ impl RemoteSessionWindow {
         });
     }
 
+    fn handle_mouse_up_out(
+        &mut self,
+        button: MouseButton,
+        pos: gpui_kit::Point<gpui_kit::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let btn_bit = match button {
+            MouseButton::Left => 1u8 << 0,
+            MouseButton::Right => 1u8 << 1,
+            MouseButton::Middle => 1u8 << 2,
+            MouseButton::Navigate(gpui_kit::NavigationDirection::Back) => 1u8 << 3,
+            MouseButton::Navigate(gpui_kit::NavigationDirection::Forward) => 1u8 << 4,
+        };
+        if (self.held_mouse_mask & btn_bit) != 0 {
+            self.handle_mouse_button(button, pos, false, window, cx);
+        }
+    }
+
     fn handle_scroll(&mut self, ev: &ScrollEvent) {
         if self.telemetry.state != ClientConnectionState::Connected || self.show_file_panel {
             return;
@@ -348,9 +398,20 @@ impl RemoteSessionWindow {
         let Some((nx, ny)) = self.canvas_state.lock().window_pos_to_norm(ev.position) else {
             return;
         };
+        // gpui-fast-windows pre-multiplies WM_MOUSEWHEEL by system wheel_scroll_lines (default 3)
+        // and negates WM_MOUSEHWHEEL (* wheel_scroll_chars, default 3). Undo both so Host's
+        // SendInput(MOUSEEVENTF_WHEEL/HWHEEL) receives native 120-unit notches and correct sign.
         let (dx, dy) = match ev.delta {
-            ScrollDelta::Lines(p) => (p.x * 120.0, p.y * 120.0),
-            ScrollDelta::Pixels(p) => (f32::from(p.x) * 3.0, f32::from(p.y) * 3.0),
+            ScrollDelta::Lines(p) => {
+                if ev.modifiers.shift && p.y.abs() < 0.01 && p.x.abs() > 0.01 {
+                    // GPUI converted Shift+WM_MOUSEWHEEL into positive x; restore vertical wheel
+                    // because Shift is already forwarded to Host via handle_modifiers_changed.
+                    (0.0, p.x * (120.0 / 3.0))
+                } else {
+                    (-p.x * (120.0 / 3.0), p.y * (120.0 / 3.0))
+                }
+            }
+            ScrollDelta::Pixels(p) => (-f32::from(p.x) * 3.0, f32::from(p.y) * 3.0),
         };
         if dy.abs() > 0.5 {
             self.session.send_mouse(MouseEventMsg {
@@ -367,6 +428,62 @@ impl RemoteSessionWindow {
                 norm_y: ny,
                 wheel_delta: dx.round() as i32,
             });
+        }
+    }
+
+    fn handle_modifiers_changed(
+        &mut self,
+        ev: &ModifiersChangedEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let prev = self.held_modifiers;
+        let next = ev.modifiers;
+        self.held_modifiers = next;
+
+        let prev_caps = self.last_capslock;
+        self.last_capslock = Some(ev.capslock.on);
+
+        if self.telemetry.state != ClientConnectionState::Connected || self.show_file_panel {
+            return;
+        }
+
+        let pairs: [(bool, bool, u32, u16, bool); 4] = [
+            (prev.shift, next.shift, 0x10, 0x2A, false),
+            (prev.control, next.control, 0x11, 0x1D, false),
+            (prev.alt, next.alt, 0x12, 0x38, false),
+            (prev.platform, next.platform, 0x5B, 0x5B, true),
+        ];
+        let mut emitted = false;
+        for (was_down, is_down, vk, scan, ext) in pairs {
+            if was_down != is_down {
+                self.session.send_key(KeyEventMsg {
+                    virtual_key: vk,
+                    scan_code: scan,
+                    is_down,
+                    is_extended: ext,
+                });
+                emitted = true;
+            }
+        }
+        if let Some(was_caps) = prev_caps {
+            if was_caps != ev.capslock.on {
+                self.session.send_key(KeyEventMsg {
+                    virtual_key: 0x14,
+                    scan_code: 0x3A,
+                    is_down: true,
+                    is_extended: false,
+                });
+                self.session.send_key(KeyEventMsg {
+                    virtual_key: 0x14,
+                    scan_code: 0x3A,
+                    is_down: false,
+                    is_extended: false,
+                });
+                emitted = true;
+            }
+        }
+        if emitted {
+            cx.stop_propagation();
         }
     }
 
@@ -979,6 +1096,9 @@ impl Render for RemoteSessionWindow {
             .on_key_up(cx.listener(|this, ev: &KeyUpEvent, window, cx| {
                 this.handle_key_event(&ev.keystroke, false, window, cx);
             }))
+            .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, _, cx| {
+                this.handle_modifiers_changed(ev, cx);
+            }))
             // Custom M3 Window TitleBar
             .child({
                 let t = m3(cx);
@@ -1048,6 +1168,12 @@ impl Render for RemoteSessionWindow {
                             this.handle_mouse_button(MouseButton::Left, ev.position, false, window, cx);
                         }),
                     )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                            this.handle_mouse_up_out(MouseButton::Left, ev.position, window, cx);
+                        }),
+                    )
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(|this, ev: &MouseDownEvent, window, cx| {
@@ -1060,6 +1186,12 @@ impl Render for RemoteSessionWindow {
                             this.handle_mouse_button(MouseButton::Right, ev.position, false, window, cx);
                         }),
                     )
+                    .on_mouse_up_out(
+                        MouseButton::Right,
+                        cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                            this.handle_mouse_up_out(MouseButton::Right, ev.position, window, cx);
+                        }),
+                    )
                     .on_mouse_down(
                         MouseButton::Middle,
                         cx.listener(|this, ev: &MouseDownEvent, window, cx| {
@@ -1070,6 +1202,82 @@ impl Render for RemoteSessionWindow {
                         MouseButton::Middle,
                         cx.listener(|this, ev: &MouseUpEvent, window, cx| {
                             this.handle_mouse_button(MouseButton::Middle, ev.position, false, window, cx);
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Middle,
+                        cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                            this.handle_mouse_up_out(MouseButton::Middle, ev.position, window, cx);
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Navigate(gpui_kit::NavigationDirection::Back),
+                        cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                            this.handle_mouse_button(
+                                MouseButton::Navigate(gpui_kit::NavigationDirection::Back),
+                                ev.position,
+                                true,
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Navigate(gpui_kit::NavigationDirection::Back),
+                        cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                            this.handle_mouse_button(
+                                MouseButton::Navigate(gpui_kit::NavigationDirection::Back),
+                                ev.position,
+                                false,
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Navigate(gpui_kit::NavigationDirection::Back),
+                        cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                            this.handle_mouse_up_out(
+                                MouseButton::Navigate(gpui_kit::NavigationDirection::Back),
+                                ev.position,
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Navigate(gpui_kit::NavigationDirection::Forward),
+                        cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                            this.handle_mouse_button(
+                                MouseButton::Navigate(gpui_kit::NavigationDirection::Forward),
+                                ev.position,
+                                true,
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Navigate(gpui_kit::NavigationDirection::Forward),
+                        cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                            this.handle_mouse_button(
+                                MouseButton::Navigate(gpui_kit::NavigationDirection::Forward),
+                                ev.position,
+                                false,
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Navigate(gpui_kit::NavigationDirection::Forward),
+                        cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                            this.handle_mouse_up_out(
+                                MouseButton::Navigate(gpui_kit::NavigationDirection::Forward),
+                                ev.position,
+                                window,
+                                cx,
+                            );
                         }),
                     )
                     .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, _| {

@@ -32,9 +32,10 @@ use nyan_wire::{
     serialize_server_hello, serialize_video_frame, AudioCodecType, AudioFrameMsg, AuthResultMsg,
     CodecCapabilitiesMsg, DynamicQualityMode, MonitorInfo, MsgType, QualityPreset, ServerHelloMsg,
     SessionConfigMsg, SessionPermissions, VideoCodecType, VideoFrameMsg,
-    CODEC_CAP_FLAG_AUTO_SELECT, CODEC_CAP_FLAG_ENABLE_HYBRID_STILL, CODEC_CAP_FLAG_ENABLE_UDP_FEC,
-    CODEC_CAP_FLAG_PREFER_444, CODEC_CAP_HEVC_444, CODEC_CAP_HYBRID_STILL,
-    CODEC_CAP_UDP_MEDIA_DATAGRAM, FEEDBACK_FLAG_NEED_KEYFRAME, PROTOCOL_VERSION,
+    CODEC_CAP_AV1, CODEC_CAP_FLAG_AUTO_SELECT, CODEC_CAP_FLAG_ENABLE_HYBRID_STILL,
+    CODEC_CAP_FLAG_ENABLE_UDP_FEC, CODEC_CAP_FLAG_PREFER_444, CODEC_CAP_H264, CODEC_CAP_HEVC,
+    CODEC_CAP_HEVC_444, CODEC_CAP_HYBRID_STILL, CODEC_CAP_UDP_MEDIA_DATAGRAM,
+    FEEDBACK_FLAG_NEED_KEYFRAME, PROTOCOL_VERSION,
 };
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
@@ -150,8 +151,30 @@ impl RemoteHostServer {
                     continue;
                 }
 
-                let bind_addr = format!("0.0.0.0:{}", snap.listen_port);
-                match TcpListener::bind(&bind_addr).await {
+                let bind_res = (|| -> std::io::Result<TcpListener> {
+                    if let Ok(sock) = socket2::Socket::new(
+                        socket2::Domain::IPV6,
+                        socket2::Type::STREAM,
+                        Some(socket2::Protocol::TCP),
+                    ) {
+                        let _ = sock.set_only_v6(false);
+                        let _ = sock.set_reuse_address(true);
+                        let v6_addr = std::net::SocketAddr::from((
+                            std::net::Ipv6Addr::UNSPECIFIED,
+                            snap.listen_port,
+                        ));
+                        if sock.bind(&v6_addr.into()).is_ok() && sock.listen(128).is_ok() {
+                            sock.set_nonblocking(true)?;
+                            let std_listener: std::net::TcpListener = sock.into();
+                            return TcpListener::from_std(std_listener);
+                        }
+                    }
+                    let std_listener =
+                        std::net::TcpListener::bind(format!("0.0.0.0:{}", snap.listen_port))?;
+                    std_listener.set_nonblocking(true)?;
+                    TcpListener::from_std(std_listener)
+                })();
+                match bind_res {
                     Ok(listener) => {
                         let actual_port = listener
                             .local_addr()
@@ -162,7 +185,7 @@ impl RemoteHostServer {
                             listen_port: actual_port,
                             error: None,
                         };
-                        tracing::info!(port = actual_port, "Nyan-Desk Host TCP listening");
+                        tracing::info!(port = actual_port, "Nyan-Desk Host TCP listening (dual-stack)");
 
                         loop {
                             tokio::select! {
@@ -175,7 +198,7 @@ impl RemoteHostServer {
                                             if srv_tcp.settings.snapshot().host_enabled {
                                                 srv_tcp.spawn_tcp_session(
                                                     stream,
-                                                    addr.ip().to_string(),
+                                                    addr.ip().to_canonical().to_string(),
                                                     "TCP 直连".to_string(),
                                                     None,
                                                     None,
@@ -513,20 +536,18 @@ async fn run_host_client_session(
     }
 
     let mut via_same_account = false;
-    if !auth_ok {
-        if let Some(acct_tok) = &same_account_token {
-            if !acct_tok.is_empty() && !client_hello.same_account_proof.is_empty() {
-                let acct_digest = hash_same_account_token(acct_tok);
-                let expected_acct = compute_auth_proof(
-                    &keys.auth_key,
-                    &acct_digest,
-                    &server_nonce,
-                    &client_hello.client_nonce,
-                );
-                if constant_time_equal(&client_hello.same_account_proof, &expected_acct) {
-                    auth_ok = true;
-                    via_same_account = true;
-                }
+    if let Some(acct_tok) = &same_account_token {
+        if !acct_tok.is_empty() && !client_hello.same_account_proof.is_empty() {
+            let acct_digest = hash_same_account_token(acct_tok);
+            let expected_acct = compute_auth_proof(
+                &keys.auth_key,
+                &acct_digest,
+                &server_nonce,
+                &client_hello.client_nonce,
+            );
+            if constant_time_equal(&client_hello.same_account_proof, &expected_acct) {
+                auth_ok = true;
+                via_same_account = true;
             }
         }
     }
@@ -716,6 +737,7 @@ async fn run_host_client_session(
             let mut use_444 = false;
             let mut hybrid_still_active = false;
             let mut cur_monitor = cap_mon_idx.load(Ordering::Relaxed);
+            let mut d3d11_device_changed = false;
             let mut frame_id: u64 = 0;
             let mut last_frame_sent_at = Instant::now();
             let mut last_change_at = Instant::now();
@@ -733,16 +755,28 @@ async fn run_host_client_session(
                 // Check monitor switch
                 let req_mon = cap_mon_idx.load(Ordering::Relaxed);
                 if req_mon != cur_monitor {
-                    capturer.select_monitor(req_mon);
-                    cur_monitor = capturer.active_monitor_index();
-                    *cap_monitors.write() = capturer.monitors().to_vec();
-                    cap_force_key.store(true, Ordering::Relaxed);
-                    cap_cfg_dirty.store(true, Ordering::Relaxed);
+                    if capturer.select_monitor(req_mon) {
+                        let _ = capturer.ensure_initialized();
+                        cur_monitor = capturer.active_monitor_index();
+                        *cap_monitors.write() = capturer.monitors().to_vec();
+                        d3d11_device_changed = true;
+                        cap_force_key.store(true, Ordering::Relaxed);
+                        cap_cfg_dirty.store(true, Ordering::Relaxed);
+                    } else {
+                        // Requested monitor no longer exists; reconcile atomic to actual monitor
+                        cap_mon_idx.store(cur_monitor, Ordering::Relaxed);
+                    }
                 }
 
                 // Apply SessionConfig / CodecCapabilities changes (Stage 1, 2 & 3)
                 let cfg_snap = *cap_cfg.read();
                 if cap_cfg_dirty.swap(false, Ordering::AcqRel) {
+                    if d3d11_device_changed {
+                        // Force fresh MfVideoEncoder bound to the newly created ID3D11Device so
+                        // GPU CopyResource never crosses mismatched D3D11 devices.
+                        mf_enc = None;
+                        d3d11_device_changed = false;
+                    }
                     let peer_caps_opt = *cap_peer_caps.read();
                     cur_codec = if let Some(pc) = peer_caps_opt {
                         let auto_sel = (pc.flags & CODEC_CAP_FLAG_AUTO_SELECT) != 0;
@@ -792,8 +826,9 @@ async fn run_host_client_session(
                     }
 
                     if cur_codec != VideoCodecType::TileDelta {
-                        // Try requested/negotiated codec, cascading gracefully if HW init fails
-                        let fallback_order: Vec<VideoCodecType> = match cur_codec {
+                        // Try requested/negotiated codec, cascading ONLY through codecs the client
+                        // actually declared decode support for (so we never push HEVC to a non-HEVC client).
+                        let raw_order: Vec<VideoCodecType> = match cur_codec {
                             VideoCodecType::Av1 => {
                                 vec![VideoCodecType::Av1, VideoCodecType::Hevc, VideoCodecType::H264]
                             }
@@ -802,6 +837,21 @@ async fn run_host_client_session(
                             }
                             _ => vec![VideoCodecType::H264],
                         };
+                        let fallback_order: Vec<VideoCodecType> = raw_order
+                            .into_iter()
+                            .filter(|c| match peer_caps_opt {
+                                Some(pc) => {
+                                    let bit = match c {
+                                        VideoCodecType::Av1 => CODEC_CAP_AV1,
+                                        VideoCodecType::Hevc => CODEC_CAP_HEVC,
+                                        VideoCodecType::H264 => CODEC_CAP_H264,
+                                        _ => 0,
+                                    };
+                                    (pc.decode_caps & bit) != 0
+                                }
+                                None => true,
+                            })
+                            .collect();
                         let mut initialized = false;
                         for candidate in fallback_order {
                             let need_new = mf_enc
@@ -881,7 +931,10 @@ async fn run_host_client_session(
                     info.encoder_label = enc_label;
                     info.zero_copy_gpu = zero_copy_gpu;
                     info.udp_fec_active = cap_udp_fec.load(Ordering::Relaxed);
-                    info.fec_recovered_frames = cap_writer.fec_recovered_rx_frames();
+                    info.fec_recovered_frames = cap_writer
+                        .transport_telemetry()
+                        .map(|t| t.fec_recovered_frames)
+                        .unwrap_or(0);
                     info.bytes_sent = cap_writer.bytes_sent();
                     info.bytes_received = cap_writer.bytes_received();
                     info.current_fps = decision.effective_fps;
@@ -952,6 +1005,7 @@ async fn run_host_client_session(
                         Err(_) => {
                             // DXGI surface lost (e.g. UAC / mode change): re-init capturer & re-attach D3D11 device
                             let _ = capturer.ensure_initialized();
+                            d3d11_device_changed = true;
                             cap_cfg_dirty.store(true, Ordering::Release);
                         }
                         Ok(None) => {
@@ -1170,17 +1224,16 @@ async fn run_host_client_session(
         })
         .ok();
 
-    // ---- Start WASAPI Loopback Audio Capture with Dynamic Opus Bitrate (only if permitted/enabled) ----
-    let aud_writer = writer.clone();
-    let aud_cfg = Arc::clone(&active_config);
-    let aud_perms = Arc::clone(&perms_arc);
-    let aud_bps = Arc::clone(&target_audio_bps);
-    let mut opus_enc = OpusStereoEncoder::new(48_000);
-    let mut applied_opus_bps = 48_000u32;
-    let mut audio_seq = 0u64;
-
-    let audio_capturer = if permissions.allow_audio && snap.audio_enabled {
-        Some(WasapiLoopbackCapturer::start(move |pcm_stereo| {
+    // ---- Start WASAPI Loopback Audio Capture with Dynamic Opus Bitrate (supports mid-session toggle) ----
+    let start_audio_capturer = || -> WasapiLoopbackCapturer {
+        let aud_writer = writer.clone();
+        let aud_cfg = Arc::clone(&active_config);
+        let aud_perms = Arc::clone(&perms_arc);
+        let aud_bps = Arc::clone(&target_audio_bps);
+        let mut opus_enc = OpusStereoEncoder::new(48_000);
+        let mut applied_opus_bps = 48_000u32;
+        let mut audio_seq = 0u64;
+        WasapiLoopbackCapturer::start(move |pcm_stereo| {
             if aud_writer.is_closed() {
                 return;
             }
@@ -1223,10 +1276,31 @@ async fn run_host_client_session(
                 payload: encode_ima_adpcm_stereo(pcm_stereo),
             };
             let _ = aud_writer.send_frame(MsgType::AudioFrame, serialize_audio_frame(&msg));
-        }))
+        })
+    };
+
+    let mut audio_capturer = if permissions.allow_audio && snap.audio_enabled {
+        Some(start_audio_capturer())
     } else {
         None
     };
+
+    enum CompletedHostUpgrade {
+        Udp {
+            udp_rx: nyan_transport::ReliableUdpReader,
+            udp_tx: nyan_transport::ReliableUdpWriter,
+            leftover: Vec<u8>,
+            new_keys: nyan_crypto::SessionKeys,
+            label: String,
+        },
+        Tcp {
+            stream: TcpStream,
+            new_keys: nyan_crypto::SessionKeys,
+            label: String,
+        },
+    }
+    let (completed_upg_tx, mut completed_upg_rx) =
+        mpsc::unbounded_channel::<CompletedHostUpgrade>();
 
     // ---- Main Async Control, Input, Clipboard & File Transfer Loop ----
     let mut clipboard = ClipboardBridge::new();
@@ -1234,6 +1308,8 @@ async fn run_host_client_session(
     let default_recv_dir = dirs::desktop_dir().unwrap_or_else(|| PathBuf::from("."));
     let mut maint_tick = tokio::time::interval(Duration::from_millis(25));
     let mut clip_counter = 0u32;
+    let mut last_rx_at = Instant::now();
+    let mut sent_disconnect = false;
 
     loop {
         tokio::select! {
@@ -1243,6 +1319,7 @@ async fn run_host_client_session(
                         MsgType::Disconnect,
                         "主机已主动断开连接".as_bytes().to_vec(),
                     );
+                    sent_disconnect = true;
                     break;
                 }
             }
@@ -1254,112 +1331,148 @@ async fn run_host_client_session(
             } => {
                 upgrade_rx = None;
                 if let Some(upg) = maybe_upg {
-                    match upg {
-                        HotUpgradeTransport::P2pUdp {
-                            channel,
-                            epoch,
-                            session_token,
-                            label,
-                        } => {
-                            match perform_path_upgrade_handshake_udp(
+                    // Run 3s NYUP handshake off the main select loop so input, Ping/Pong, and file
+                    // transfer never stall while waiting for the peer's NYUP packet.
+                    let auth_key = keys.auth_key;
+                    let done_tx = completed_upg_tx.clone();
+                    tokio::spawn(async move {
+                        match upg {
+                            HotUpgradeTransport::P2pUdp {
                                 channel,
-                                &keys.auth_key,
                                 epoch,
-                                true,
-                                &session_token,
-                                Duration::from_secs(3),
-                            )
-                            .await
-                            {
-                                Ok((udp_rx, udp_tx, leftover, new_keys)) => {
-                                    if let (Ok(send_c), Ok(recv_c)) = (
-                                        Aes256GcmCipher::new(&new_keys.s2c_key, &new_keys.s2c_salt),
-                                        Aes256GcmCipher::new(&new_keys.c2s_key, &new_keys.c2s_salt),
-                                    ) {
-                                        let new_peer_ip = udp_tx.peer_addr().ip().to_string();
-                                        reader.hot_swap_to_udp(
+                                session_token,
+                                label,
+                            } => {
+                                match perform_path_upgrade_handshake_udp(
+                                    channel,
+                                    &auth_key,
+                                    epoch,
+                                    true,
+                                    &session_token,
+                                    Duration::from_secs(3),
+                                )
+                                .await
+                                {
+                                    Ok((udp_rx, udp_tx, leftover, new_keys)) => {
+                                        let _ = done_tx.send(CompletedHostUpgrade::Udp {
                                             udp_rx,
-                                            udp_tx.clone(),
-                                            recv_c,
+                                            udp_tx,
                                             leftover,
+                                            new_keys,
+                                            label,
+                                        });
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            session_id,
+                                            error = %e,
+                                            "Host P2P UDP hot-upgrade handshake failed; staying on Relay"
                                         );
-                                        if writer.hot_swap_to_udp(udp_tx, send_c).is_ok() {
-                                            let want_fec = snap.udp_fec_datagrams_enabled
-                                                && peer_caps.read().is_some_and(|pc| {
-                                                    (pc.decode_caps & CODEC_CAP_UDP_MEDIA_DATAGRAM) != 0
-                                                        && (pc.flags & CODEC_CAP_FLAG_ENABLE_UDP_FEC) != 0
-                                                });
-                                            writer.enable_udp_media_datagrams(want_fec);
-                                            udp_fec_active.store(want_fec, Ordering::Relaxed);
-                                            force_keyframe.store(true, Ordering::Release);
-                                            let mut inf = info_arc.write();
-                                            inf.peer_ip = new_peer_ip;
-                                            inf.transport_label = format!("{label} · 热升级");
-                                            inf.udp_fec_active = writer.udp_media_datagrams_enabled();
-                                            tracing::info!(
-                                                session_id,
-                                                label = %inf.transport_label,
-                                                udp_fec = inf.udp_fec_active,
-                                                "Host seamlessly hot-upgraded Relay -> P2P UDP"
-                                            );
-                                        }
                                     }
                                 }
-                                Err(e) => {
-                                    tracing::warn!(
-                                        session_id,
-                                        error = %e,
-                                        "Host P2P UDP hot-upgrade handshake failed; staying on Relay"
-                                    );
+                            }
+                            HotUpgradeTransport::P2pTcp {
+                                stream,
+                                epoch,
+                                session_token,
+                                label,
+                            } => {
+                                match perform_path_upgrade_handshake_tcp(
+                                    stream,
+                                    &auth_key,
+                                    epoch,
+                                    true,
+                                    &session_token,
+                                    Duration::from_secs(3),
+                                )
+                                .await
+                                {
+                                    Ok((stream, new_keys)) => {
+                                        let _ = done_tx.send(CompletedHostUpgrade::Tcp {
+                                            stream,
+                                            new_keys,
+                                            label,
+                                        });
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            session_id,
+                                            error = %e,
+                                            "Host P2P TCP hot-upgrade handshake failed; staying on Relay"
+                                        );
+                                    }
                                 }
                             }
                         }
-                        HotUpgradeTransport::P2pTcp {
-                            stream,
-                            epoch,
-                            session_token,
-                            label,
-                        } => {
-                            match perform_path_upgrade_handshake_tcp(
-                                stream,
-                                &keys.auth_key,
-                                epoch,
-                                true,
-                                &session_token,
-                                Duration::from_secs(3),
-                            )
-                            .await
-                            {
-                                Ok((tcp_stream, new_keys)) => {
-                                    if let (Ok(peer_a), Ok(send_c), Ok(recv_c)) = (
-                                        tcp_stream.peer_addr(),
-                                        Aes256GcmCipher::new(&new_keys.s2c_key, &new_keys.s2c_salt),
-                                        Aes256GcmCipher::new(&new_keys.c2s_key, &new_keys.c2s_salt),
-                                    ) {
-                                        let (r_half, w_half) = tcp_stream.into_split();
-                                        reader.hot_swap_to_tcp(r_half, recv_c);
-                                        if writer.hot_swap_to_tcp(w_half, peer_a, send_c).is_ok() {
-                                            udp_fec_active.store(false, Ordering::Relaxed);
-                                            force_keyframe.store(true, Ordering::Release);
-                                            let mut inf = info_arc.write();
-                                            inf.peer_ip = peer_a.ip().to_string();
-                                            inf.transport_label = format!("{label} · 热升级");
-                                            inf.udp_fec_active = false;
-                                            tracing::info!(
-                                                session_id,
-                                                label = %inf.transport_label,
-                                                "Host seamlessly hot-upgraded Relay -> P2P TCP"
-                                            );
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    tracing::warn!(
-                                        session_id,
-                                        error = %e,
-                                        "Host P2P TCP hot-upgrade handshake failed; staying on Relay"
-                                    );
-                                }
+                    });
+                }
+            }
+            Some(done_upg) = completed_upg_rx.recv() => {
+                match done_upg {
+                    CompletedHostUpgrade::Udp {
+                        udp_rx,
+                        udp_tx,
+                        leftover,
+                        new_keys,
+                        label,
+                    } => {
+                        if let (Ok(send_c), Ok(recv_c)) = (
+                            Aes256GcmCipher::new(&new_keys.s2c_key, &new_keys.s2c_salt),
+                            Aes256GcmCipher::new(&new_keys.c2s_key, &new_keys.c2s_salt),
+                        ) {
+                            let new_peer_ip = udp_tx.peer_addr().ip().to_canonical().to_string();
+                            reader.hot_swap_to_udp(
+                                udp_rx,
+                                udp_tx.clone(),
+                                recv_c,
+                                leftover,
+                            );
+                            if writer.hot_swap_to_udp(udp_tx, send_c).is_ok() {
+                                let want_fec = snap.udp_fec_datagrams_enabled
+                                    && peer_caps.read().is_some_and(|pc| {
+                                        (pc.decode_caps & CODEC_CAP_UDP_MEDIA_DATAGRAM) != 0
+                                            && (pc.flags & CODEC_CAP_FLAG_ENABLE_UDP_FEC) != 0
+                                    });
+                                writer.enable_udp_media_datagrams(want_fec);
+                                udp_fec_active.store(want_fec, Ordering::Relaxed);
+                                force_keyframe.store(true, Ordering::Release);
+                                let mut inf = info_arc.write();
+                                inf.peer_ip = new_peer_ip;
+                                inf.transport_label = format!("{label} · 热升级");
+                                inf.udp_fec_active = writer.udp_media_datagrams_enabled();
+                                tracing::info!(
+                                    session_id,
+                                    label = %inf.transport_label,
+                                    udp_fec = inf.udp_fec_active,
+                                    "Host seamlessly hot-upgraded Relay -> P2P UDP"
+                                );
+                            }
+                        }
+                    }
+                    CompletedHostUpgrade::Tcp {
+                        stream,
+                        new_keys,
+                        label,
+                    } => {
+                        if let (Ok(peer_a), Ok(send_c), Ok(recv_c)) = (
+                            stream.peer_addr(),
+                            Aes256GcmCipher::new(&new_keys.s2c_key, &new_keys.s2c_salt),
+                            Aes256GcmCipher::new(&new_keys.c2s_key, &new_keys.c2s_salt),
+                        ) {
+                            let (r_half, w_half) = stream.into_split();
+                            reader.hot_swap_to_tcp(r_half, recv_c);
+                            if writer.hot_swap_to_tcp(w_half, peer_a, send_c).is_ok() {
+                                udp_fec_active.store(false, Ordering::Relaxed);
+                                force_keyframe.store(true, Ordering::Release);
+                                let mut inf = info_arc.write();
+                                inf.peer_ip = peer_a.ip().to_canonical().to_string();
+                                inf.transport_label = format!("{label} · 热升级");
+                                inf.udp_fec_active = false;
+                                tracing::info!(
+                                    session_id,
+                                    label = %inf.transport_label,
+                                    "Host seamlessly hot-upgraded Relay -> P2P TCP"
+                                );
                             }
                         }
                     }
@@ -1369,14 +1482,22 @@ async fn run_host_client_session(
                 if writer.is_closed() {
                     break;
                 }
+                // Application-level TCP liveness guard (clients send Ping every 1s & feedback every 200ms)
+                if !writer.is_udp() && last_rx_at.elapsed() >= Duration::from_secs(20) {
+                    tracing::warn!(session_id, "Host TCP session idle liveness timeout (20s)");
+                    break;
+                }
                 // Pump active file transfer chunks under bulk backpressure
                 file_mgr.pump_outgoing(&writer);
 
-                // Poll host clipboard every ~300ms
+                // Poll host clipboard & dynamic audio toggle every ~300ms
                 clip_counter = clip_counter.wrapping_add(1);
                 if clip_counter % 12 == 0 {
                     let perms = *perms_arc.read();
                     let cfg = *active_config.read();
+                    if audio_capturer.is_none() && perms.allow_audio && snap.audio_enabled {
+                        audio_capturer = Some(start_audio_capturer());
+                    }
                     if perms.allow_clipboard && cfg.clipboard_enabled {
                         if let Some(text) = clipboard.poll_changed_text() {
                             let _ = writer.send_frame(MsgType::ClipboardText, text.into_bytes());
@@ -1388,6 +1509,7 @@ async fn run_host_client_session(
                 let Ok(frame) = frame_res else {
                     break;
                 };
+                last_rx_at = Instant::now();
                 let now_ms = start_instant.elapsed().as_millis() as i64;
                 let perms = *perms_arc.read();
 
@@ -1436,12 +1558,17 @@ async fn run_host_client_session(
                     }
                     MsgType::SwitchMonitor => {
                         if let Ok(idx) = deserialize_switch_monitor(&frame.payload) {
-                            active_monitor_idx.store(idx, Ordering::Relaxed);
                             let mons = enumerate_monitors();
                             *active_monitors.write() = mons.clone();
+                            let valid_idx = if mons.iter().any(|m| m.index == idx) {
+                                active_monitor_idx.store(idx, Ordering::Relaxed);
+                                idx
+                            } else {
+                                active_monitor_idx.load(Ordering::Relaxed)
+                            };
                             let _ = writer.send_frame(
                                 MsgType::MonitorList,
-                                serialize_monitor_list(&mons, idx),
+                                serialize_monitor_list(&mons, valid_idx),
                             );
                         }
                     }
@@ -1486,16 +1613,34 @@ async fn run_host_client_session(
                     MsgType::FileListRequest => {
                         if perms.allow_file_transfer {
                             file_mgr.handle_file_list_request(&frame.payload, &writer);
+                        } else {
+                            file_mgr.reject_list_request(
+                                &frame.payload,
+                                "远端主机未允许文件传输",
+                                &writer,
+                            );
                         }
                     }
                     MsgType::FileMkdirRequest => {
                         if perms.allow_file_transfer {
                             file_mgr.handle_file_mkdir_request(&frame.payload, &writer);
+                        } else {
+                            file_mgr.reject_mkdir_request(
+                                &frame.payload,
+                                "远端主机未允许文件传输",
+                                &writer,
+                            );
                         }
                     }
                     MsgType::FileTransferOffer => {
                         if perms.allow_file_transfer {
                             file_mgr.handle_offer(&frame.payload, &default_recv_dir, &writer);
+                        } else {
+                            file_mgr.reject_offer(
+                                &frame.payload,
+                                "远端主机未允许文件传输",
+                                &writer,
+                            );
                         }
                     }
                     MsgType::FileTransferAccept => {
@@ -1526,7 +1671,12 @@ async fn run_host_client_session(
     }
 
     stop_flag.store(true, Ordering::SeqCst);
-    writer.close();
+    if sent_disconnect {
+        writer.close_graceful();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    } else {
+        writer.close();
+    }
     sessions.write().remove(&session_id);
     let _ = tokio::task::spawn_blocking(move || {
         if let Some(mut ac) = audio_capturer {

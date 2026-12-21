@@ -221,6 +221,10 @@ impl FileTransferView {
                 self.session.request_remote_list(sel);
                 return;
             }
+            if self.local_path.trim().is_empty() {
+                window.push_notification((NotificationType::Warning, "请先进入本地磁盘目录再下载"), cx);
+                return;
+            }
             let save_path = PathBuf::from(&self.local_path).join(&entry.name);
             self.session.start_download(sel, save_path);
             window.push_notification((NotificationType::Info, "已开始下载文件"), cx);

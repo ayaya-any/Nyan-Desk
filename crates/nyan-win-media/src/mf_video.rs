@@ -10,9 +10,9 @@ use crate::d3d11_pipeline::{
     D3D11GpuDecodeReadback, D3D11VideoProcessorPipeline, GpuOutputPixelFormat,
 };
 use nyan_codec::{
-    ayuv_to_bgra, bgra_to_ayuv, bgra_to_nv12, bgra_to_nv12_scaled, codec_bitrate_for_preset,
-    nv12_to_bgra, video_payload_contains_keyframe, CapturedFrame, DecodedVideoFrame,
-    EncodedVideoPacket, PixelRect, VideoDecoder, VideoEncoder,
+    ayuv_to_bgra, bgra_to_ayuv, bgra_to_ayuv_scaled, bgra_to_nv12, bgra_to_nv12_scaled,
+    codec_bitrate_for_preset, nv12_to_bgra, video_payload_contains_keyframe, CapturedFrame,
+    DecodedVideoFrame, EncodedVideoPacket, PixelRect, VideoDecoder, VideoEncoder,
 };
 use nyan_wire::{
     QualityPreset, VideoCodecType, VideoFrameMsg, CODEC_CAP_AV1, CODEC_CAP_H264, CODEC_CAP_HEVC,
@@ -1260,7 +1260,20 @@ impl VideoEncoder for MfVideoEncoder {
             if self.cpu_yuv_buf.len() < ayuv_len {
                 self.cpu_yuv_buf.resize(ayuv_len, 0);
             }
-            bgra_to_ayuv(&frame.bgra, frame.stride as usize, ew, eh, &mut self.cpu_yuv_buf, ew * 4);
+            if ew == frame.width as usize && eh == frame.height as usize {
+                bgra_to_ayuv(&frame.bgra, frame.stride as usize, ew, eh, &mut self.cpu_yuv_buf, ew * 4);
+            } else {
+                bgra_to_ayuv_scaled(
+                    &frame.bgra,
+                    frame.stride as usize,
+                    frame.width as usize,
+                    frame.height as usize,
+                    ew,
+                    eh,
+                    &mut self.cpu_yuv_buf,
+                    ew * 4,
+                );
+            }
         } else {
             let nv12_len = ew * eh * 3 / 2;
             if self.cpu_yuv_buf.len() < nv12_len {

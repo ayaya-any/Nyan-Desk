@@ -153,8 +153,9 @@ impl Element for RemoteCanvasElement {
                         st.last_uploaded_seq = frame.seq;
                     }
                 } else if let Some(tex) = st.texture {
-                    // Use partial sub-region GPU uploads when TileDelta supplies small dirty rects!
+                    // Use partial sub-region GPU uploads ONLY when no intermediate delta frame was skipped
                     let use_partial = !frame.full_frame
+                        && frame.seq == st.last_uploaded_seq.saturating_add(1)
                         && !frame.dirty_rects.is_empty()
                         && frame.dirty_rects.len() <= 24;
                     if use_partial {
