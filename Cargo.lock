@@ -5008,7 +5008,7 @@ dependencies = [
 
 [[package]]
 name = "nyan-codec"
-version = "0.2.0"
+version = "0.2.2"
 dependencies = [
  "cc",
  "flate2",
@@ -5019,7 +5019,7 @@ dependencies = [
 
 [[package]]
 name = "nyan-crypto"
-version = "0.2.0"
+version = "0.2.2"
 dependencies = [
  "ring",
  "thiserror 2.0.21",
@@ -5027,7 +5027,7 @@ dependencies = [
 
 [[package]]
 name = "nyan-desktop"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5049,7 +5049,7 @@ dependencies = [
 
 [[package]]
 name = "nyan-session"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -5076,7 +5076,7 @@ dependencies = [
 
 [[package]]
 name = "nyan-transport"
-version = "0.2.0"
+version = "0.2.2"
 dependencies = [
  "bytes",
  "nyan-crypto",
@@ -5091,7 +5091,7 @@ dependencies = [
 
 [[package]]
 name = "nyan-win-capture"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "nyan-codec",
  "nyan-wire",
@@ -5101,7 +5101,7 @@ dependencies = [
 
 [[package]]
 name = "nyan-win-input"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "nyan-wire",
  "windows 0.62.2",
@@ -5109,7 +5109,7 @@ dependencies = [
 
 [[package]]
 name = "nyan-win-media"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "nyan-codec",
  "nyan-wire",
@@ -5120,7 +5120,7 @@ dependencies = [
 
 [[package]]
 name = "nyan-wire"
-version = "0.2.0"
+version = "0.2.2"
 dependencies = [
  "serde",
  "serde_json",

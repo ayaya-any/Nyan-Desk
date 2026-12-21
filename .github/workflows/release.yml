@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_override:
-        description: '测试打包版本号（仅 workflow_dispatch 时用于命名，不创建 Release，例如 v0.2.1）'
+        description: '测试打包版本号（仅 workflow_dispatch 时用于命名，不创建 Release，例如 v0.2.2）'
         required: false
-        default: 'v0.2.1'
+        default: 'v0.2.2'
 
 permissions:
   contents: write
@@ -44,12 +44,12 @@ jobs:
             $tag = $env:GITHUB_REF_NAME
           } else {
             $tag = "${{ github.event.inputs.tag_override }}"
-            if ([string]::IsNullOrWhiteSpace($tag)) { $tag = 'v0.2.1' }
+            if ([string]::IsNullOrWhiteSpace($tag)) { $tag = 'v0.2.2' }
           }
           $fullVersion = $tag.TrimStart('v')
           $baseVersion = ($fullVersion -split '-')[0]
           if ($baseVersion -notmatch '^\d+\.\d+\.\d+$') {
-            $baseVersion = '0.2.1'
+            $baseVersion = '0.2.2'
           }
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "full_version=$fullVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
